@@ -54,6 +54,7 @@ cvmm_grouped_backward_call = None
 cvmm_grouped_backward_lowmem_call = None
 cvmm_grouped_backward_weighted_w_call = None
 cvmm_weighted_route_bwd_x_call = None
+cvmm_weighted_reduce_call = None
 cvmm_reduction_tuned_shapes = set()
 cvmm_use_lowmem_grouped_backward = os.environ.get("CVMM_DISABLE_LOWMEM_GROUPED_BACKWARD", "0").lower() not in ("1", "true", "yes", "on")
 cvmm_use_triton_expert_offsets = os.environ.get("CVMM_DISABLE_TRITON_EXPERT_OFFSETS", "0").lower() not in ("1", "true", "yes", "on")
@@ -62,6 +63,7 @@ cvmm_lowmem_min_top_k = int(os.environ.get("CVMM_LOWMEM_MIN_TOP_K", "32"))
 cvmm_lowmem_chunk_size = int(os.environ.get("CVMM_LOWMEM_CHUNK_SIZE", "0"))
 cvmm_force_gather_x_grad_w = os.environ.get("CVMM_GATHER_X_GRAD_W", "0").lower() in ("1", "true", "yes", "on")
 cvmm_gather_x_grad_w_max_top_k = int(os.environ.get("CVMM_GATHER_X_GRAD_W_MAX_TOP_K", "8"))
+cvmm_use_weighted_reduce = os.environ.get("CVMM_DISABLE_WEIGHTED_REDUCE", "0").lower() not in ("1", "true", "yes", "on")
 
 
 
@@ -93,7 +95,7 @@ def _cvmm_use_fast_single_expert_indexed_forward(device: torch.device) -> bool:
     return props.major == 8 and props.minor == 0
 
 def create_kernels():
-    global cvmm_backward_kernel3, cvmm_triton_call, cvmm_triton_into_call, cvmm_triton_accumulate_call, cvmm_triton_reduction_call, cvmm_group_routes_call, cvmm_expert_offsets_call, cvmm_grouped_backward_call, cvmm_grouped_backward_lowmem_call, cvmm_grouped_backward_weighted_w_call, cvmm_weighted_route_bwd_x_call
+    global cvmm_backward_kernel3, cvmm_triton_call, cvmm_triton_into_call, cvmm_triton_accumulate_call, cvmm_triton_reduction_call, cvmm_group_routes_call, cvmm_expert_offsets_call, cvmm_grouped_backward_call, cvmm_grouped_backward_lowmem_call, cvmm_grouped_backward_weighted_w_call, cvmm_weighted_route_bwd_x_call, cvmm_weighted_reduce_call
 
     if cvmm_triton_call is not None:
         return
@@ -1007,6 +1009,78 @@ def create_kernels():
 
     @triton.autotune(
         configs=[
+            triton.Config({'BLOCK_TOKENS': 8, 'BLOCK_N': 128}, num_stages=4, num_warps=4),
+            triton.Config({'BLOCK_TOKENS': 16, 'BLOCK_N': 64}, num_stages=4, num_warps=4),
+            triton.Config({'BLOCK_TOKENS': 8, 'BLOCK_N': 256}, num_stages=4, num_warps=8),
+            triton.Config({'BLOCK_TOKENS': 16, 'BLOCK_N': 128}, num_stages=4, num_warps=8),
+            triton.Config({'BLOCK_TOKENS': 32, 'BLOCK_N': 64}, num_stages=4, num_warps=8),
+        ],
+        key=['TOKENS', 'N', 'REDUCE_SIZE', 'out_dtype_id']
+    )
+    @triton.jit
+    def cvmm_weighted_reduce_kernel(
+        src_ptr, weight_ptr, out_ptr,
+        TOKENS: tl.constexpr, N: tl.constexpr, REDUCE_SIZE: tl.constexpr,
+        stride_src_m, stride_src_n, stride_weight_t, stride_weight_r, stride_out_m, stride_out_n,
+        out_dtype_id: tl.constexpr,
+        BLOCK_TOKENS: tl.constexpr, BLOCK_N: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_t = pid_t * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = (offs_t[:, None] < TOKENS) & (offs_n[None, :] < N)
+        acc = tl.zeros((BLOCK_TOKENS, BLOCK_N), dtype=tl.float32)
+        for route in range(0, REDUCE_SIZE):
+            vals = tl.load(
+                src_ptr + (offs_t[:, None] * REDUCE_SIZE + route) * stride_src_m + offs_n[None, :] * stride_src_n,
+                mask=mask,
+                other=0.0,
+            )
+            weights = tl.load(
+                weight_ptr + offs_t * stride_weight_t + route * stride_weight_r,
+                mask=offs_t < TOKENS,
+                other=0.0,
+            )
+            acc += vals.to(tl.float32) * weights[:, None].to(tl.float32)
+        if out_dtype_id == 1:
+            out_vals = acc.to(tl.float16)
+        elif out_dtype_id == 2:
+            out_vals = acc.to(tl.bfloat16)
+        else:
+            out_vals = acc
+        tl.store(
+            out_ptr + offs_t[:, None] * stride_out_m + offs_n[None, :] * stride_out_n,
+            out_vals,
+            mask=mask,
+        )
+
+
+    def cvmm_weighted_reduce(src: torch.Tensor, weights: torch.Tensor):
+        reduce_size = weights.shape[-1]
+        n = src.shape[-1]
+        tokens = weights.numel() // reduce_size
+        src_flat = src.reshape(tokens * reduce_size, n)
+        weight_flat = weights.reshape(tokens, reduce_size)
+        out = torch.empty((*weights.shape[:-1], n), device=src.device, dtype=src.dtype)
+        out_flat = out.reshape(tokens, n)
+        grid = lambda META: (
+            triton.cdiv(tokens, META['BLOCK_TOKENS']),
+            triton.cdiv(n, META['BLOCK_N']),
+        )
+        cvmm_weighted_reduce_kernel[grid](
+            src_flat, weight_flat, out_flat,
+            TOKENS=tokens, N=n, REDUCE_SIZE=reduce_size,
+            stride_src_m=src_flat.stride(0), stride_src_n=src_flat.stride(1),
+            stride_weight_t=weight_flat.stride(0), stride_weight_r=weight_flat.stride(1),
+            stride_out_m=out_flat.stride(0), stride_out_n=out_flat.stride(1),
+            out_dtype_id=dtype_to_type_id(src.dtype),
+        )
+        return out
+
+
+    @triton.autotune(
+        configs=[
             triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 64, 'GROUP_SIZE_M': 8}, num_stages=3, num_warps=4),
             triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 64, 'BLOCK_SIZE_K': 64, 'GROUP_SIZE_M': 8}, num_stages=3, num_warps=4),
             triton.Config({'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 64, 'GROUP_SIZE_M': 8}, num_stages=3, num_warps=4),
@@ -1463,6 +1537,7 @@ def create_kernels():
     cvmm_grouped_backward_lowmem_call = cvmm_grouped_backward_lowmem
     cvmm_grouped_backward_weighted_w_call = cvmm_grouped_backward_weighted_w
     cvmm_weighted_route_bwd_x_call = cvmm_weighted_route_bwd_x
+    cvmm_weighted_reduce_call = cvmm_weighted_reduce
 
 # torch.library.define("mylib::cvmm_triton_backward", "(Tensor x, Tensor sel_index, Tensor sel, Tensor grads, int n_experts, ScalarType key_dtype, bool op_float16, Tensor out_index) -> Tensor")
 
@@ -1542,7 +1617,10 @@ class CVMM(torch.autograd.Function):
 
         if reduction_weight is not None:
             res = res.view(*reduction_weight.shape, res.shape[-1])
-            res = (reduction_weight.unsqueeze(-2).type_as(res) @ res).squeeze(-2)
+            if cvmm_use_weighted_reduce and res.is_cuda and cvmm_weighted_reduce_call is not None:
+                res = cvmm_weighted_reduce_call(res, reduction_weight)
+            else:
+                res = (reduction_weight.unsqueeze(-2).type_as(res) @ res).squeeze(-2)
 
         ctx.op_type = out_type
         ctx.keys_type = keys.dtype
