@@ -49,6 +49,7 @@ cvmm_triton_into_call = None
 cvmm_triton_accumulate_call = None
 cvmm_triton_reduction_call = None
 cvmm_group_routes_call = None
+cvmm_route_sum_call = None
 cvmm_expert_offsets_call = None
 cvmm_grouped_backward_call = None
 cvmm_grouped_backward_lowmem_call = None
@@ -64,6 +65,9 @@ cvmm_lowmem_chunk_size = int(os.environ.get("CVMM_LOWMEM_CHUNK_SIZE", "0"))
 cvmm_force_gather_x_grad_w = os.environ.get("CVMM_GATHER_X_GRAD_W", "0").lower() in ("1", "true", "yes", "on")
 cvmm_gather_x_grad_w_max_top_k = int(os.environ.get("CVMM_GATHER_X_GRAD_W_MAX_TOP_K", "8"))
 cvmm_use_weighted_reduce = os.environ.get("CVMM_DISABLE_WEIGHTED_REDUCE", "0").lower() not in ("1", "true", "yes", "on")
+cvmm_use_route_sum = os.environ.get("CVMM_DISABLE_ROUTE_SUM", "0").lower() not in ("1", "true", "yes", "on")
+cvmm_route_sum_max_input_dim = int(os.environ.get("CVMM_ROUTE_SUM_MAX_INPUT_DIM", "1024"))
+cvmm_route_sum_max_top_k = int(os.environ.get("CVMM_ROUTE_SUM_MAX_TOP_K", "8"))
 
 
 
@@ -95,7 +99,7 @@ def _cvmm_use_fast_single_expert_indexed_forward(device: torch.device) -> bool:
     return props.major == 8 and props.minor == 0
 
 def create_kernels():
-    global cvmm_backward_kernel3, cvmm_triton_call, cvmm_triton_into_call, cvmm_triton_accumulate_call, cvmm_triton_reduction_call, cvmm_group_routes_call, cvmm_expert_offsets_call, cvmm_grouped_backward_call, cvmm_grouped_backward_lowmem_call, cvmm_grouped_backward_weighted_w_call, cvmm_weighted_route_bwd_x_call, cvmm_weighted_reduce_call
+    global cvmm_backward_kernel3, cvmm_triton_call, cvmm_triton_into_call, cvmm_triton_accumulate_call, cvmm_triton_reduction_call, cvmm_group_routes_call, cvmm_route_sum_call, cvmm_expert_offsets_call, cvmm_grouped_backward_call, cvmm_grouped_backward_lowmem_call, cvmm_grouped_backward_weighted_w_call, cvmm_weighted_route_bwd_x_call, cvmm_weighted_reduce_call
 
     if cvmm_triton_call is not None:
         return
@@ -359,6 +363,49 @@ def create_kernels():
             out_ptr + offs_m[:, None] * stride_out_m + offs_d[None, :] * stride_out_d,
             vals,
             mask=(offs_m[:, None] < N_ROUTES) & (offs_d[None, :] < D)
+        )
+
+
+    @triton.autotune(
+        configs=[
+            triton.Config({'BLOCK_TOKENS': 8, 'BLOCK_N': 128}, num_stages=4, num_warps=4),
+            triton.Config({'BLOCK_TOKENS': 16, 'BLOCK_N': 64}, num_stages=4, num_warps=4),
+            triton.Config({'BLOCK_TOKENS': 8, 'BLOCK_N': 256}, num_stages=4, num_warps=8),
+            triton.Config({'BLOCK_TOKENS': 16, 'BLOCK_N': 128}, num_stages=4, num_warps=8),
+        ],
+        key=['TOKENS', 'N', 'TOP_K', 'out_dtype_id']
+    )
+    @triton.jit
+    def cvmm_route_sum_kernel(
+        src_ptr, out_ptr,
+        TOKENS: tl.constexpr, N: tl.constexpr, TOP_K: tl.constexpr,
+        stride_src_m, stride_src_n, stride_out_m, stride_out_n,
+        out_dtype_id: tl.constexpr,
+        BLOCK_TOKENS: tl.constexpr, BLOCK_N: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_t = pid_t * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = (offs_t[:, None] < TOKENS) & (offs_n[None, :] < N)
+        acc = tl.zeros((BLOCK_TOKENS, BLOCK_N), dtype=tl.float32)
+        for route in range(0, TOP_K):
+            vals = tl.load(
+                src_ptr + (offs_t[:, None] * TOP_K + route) * stride_src_m + offs_n[None, :] * stride_src_n,
+                mask=mask,
+                other=0.0,
+            )
+            acc += vals.to(tl.float32)
+        if out_dtype_id == 1:
+            out_vals = acc.to(tl.float16)
+        elif out_dtype_id == 2:
+            out_vals = acc.to(tl.bfloat16)
+        else:
+            out_vals = acc
+        tl.store(
+            out_ptr + offs_t[:, None] * stride_out_m + offs_n[None, :] * stride_out_n,
+            out_vals,
+            mask=mask,
         )
 
 
@@ -1212,6 +1259,28 @@ def create_kernels():
         return out
 
 
+    def cvmm_route_sum(src: torch.Tensor, top_k: int):
+        if top_k == 1:
+            return src
+        total_routes = src.shape[0]
+        assert total_routes % top_k == 0
+        tokens = total_routes // top_k
+        n = src.shape[-1]
+        out = torch.empty((tokens, n), device=src.device, dtype=src.dtype)
+        grid = lambda META: (
+            triton.cdiv(tokens, META['BLOCK_TOKENS']),
+            triton.cdiv(n, META['BLOCK_N']),
+        )
+        cvmm_route_sum_kernel[grid](
+            src, out,
+            TOKENS=tokens, N=n, TOP_K=top_k,
+            stride_src_m=src.stride(0), stride_src_n=src.stride(1),
+            stride_out_m=out.stride(0), stride_out_n=out.stride(1),
+            out_dtype_id=dtype_to_type_id(src.dtype),
+        )
+        return out
+
+
     def cvmm_grouped_backward(
         x: torch.Tensor,
         sel_index: torch.Tensor,
@@ -1294,7 +1363,10 @@ def create_kernels():
                 out_dtype_id=dtype_to_type_id(grouped_x.dtype),
                 allow_tf32=False, #torch.backends.cuda.matmul.allow_tf32
             )
-            grad_x = grouped_x.view(*x.shape[:-1], top_k, x.shape[-1]).sum(-2).to(x.dtype).view_as(x)
+            if cvmm_use_route_sum and top_k <= cvmm_route_sum_max_top_k and N <= cvmm_route_sum_max_input_dim and cvmm_route_sum_call is not None and grouped_x.is_cuda:
+                grad_x = cvmm_route_sum_call(grouped_x, top_k).to(x.dtype).view_as(x)
+            else:
+                grad_x = grouped_x.view(*x.shape[:-1], top_k, x.shape[-1]).sum(-2).to(x.dtype).view_as(x)
 
         return grad_x, grad_w
 
@@ -1372,7 +1444,10 @@ def create_kernels():
                     out_dtype_id=dtype_to_type_id(chunk_grad_x.dtype),
                     allow_tf32=False, #torch.backends.cuda.matmul.allow_tf32
                 )
-                grad_x = chunk_grad_x.view(tokens, top_k, N).sum(1).view_as(x)
+                if cvmm_use_route_sum and top_k <= cvmm_route_sum_max_top_k and N <= cvmm_route_sum_max_input_dim and cvmm_route_sum_call is not None and chunk_grad_x.is_cuda:
+                    grad_x = cvmm_route_sum_call(chunk_grad_x, top_k).view_as(x)
+                else:
+                    grad_x = chunk_grad_x.view(tokens, top_k, N).sum(1).view_as(x)
             else:
                 grad_x = torch.zeros_like(x_flat)
                 raw_sel = torch.empty_like(sel_flat)
@@ -1405,7 +1480,10 @@ def create_kernels():
                         out_dtype_id=dtype_to_type_id(chunk_grad_x.dtype),
                         allow_tf32=False, #torch.backends.cuda.matmul.allow_tf32
                     )
-                    grad_x += chunk_grad_x.view(tokens, route_count, N).sum(1)
+                    if cvmm_use_route_sum and top_k <= cvmm_route_sum_max_top_k and N <= cvmm_route_sum_max_input_dim and cvmm_route_sum_call is not None and chunk_grad_x.is_cuda:
+                        grad_x += cvmm_route_sum_call(chunk_grad_x, route_count)
+                    else:
+                        grad_x += chunk_grad_x.view(tokens, route_count, N).sum(1)
 
                 grad_x = grad_x.view_as(x)
 
@@ -1532,6 +1610,7 @@ def create_kernels():
     cvmm_triton_accumulate_call = cvmm_triton_accumulate
     cvmm_triton_reduction_call = cvmm_triton_reduction
     cvmm_group_routes_call = cvmm_group_routes
+    cvmm_route_sum_call = cvmm_route_sum
     cvmm_expert_offsets_call = cvmm_expert_offsets
     cvmm_grouped_backward_call = cvmm_grouped_backward
     cvmm_grouped_backward_lowmem_call = cvmm_grouped_backward_lowmem
