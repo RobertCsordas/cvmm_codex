@@ -55,6 +55,7 @@ cvmm_grouped_backward_call = None
 cvmm_grouped_backward_lowmem_call = None
 cvmm_grouped_backward_weighted_w_call = None
 cvmm_weighted_route_bwd_x_call = None
+cvmm_weighted_store_call = None
 cvmm_weighted_reduce_call = None
 cvmm_reduction_tuned_shapes = set()
 cvmm_use_lowmem_grouped_backward = os.environ.get("CVMM_DISABLE_LOWMEM_GROUPED_BACKWARD", "0").lower() not in ("1", "true", "yes", "on")
@@ -65,6 +66,10 @@ cvmm_lowmem_chunk_size = int(os.environ.get("CVMM_LOWMEM_CHUNK_SIZE", "0"))
 cvmm_force_gather_x_grad_w = os.environ.get("CVMM_GATHER_X_GRAD_W", "0").lower() in ("1", "true", "yes", "on")
 cvmm_gather_x_grad_w_max_top_k = int(os.environ.get("CVMM_GATHER_X_GRAD_W_MAX_TOP_K", "8"))
 cvmm_use_weighted_reduce = os.environ.get("CVMM_DISABLE_WEIGHTED_REDUCE", "0").lower() not in ("1", "true", "yes", "on")
+# Opt-in: faster weighted forward for route-input FFN down projections, but it
+# stores weighted route outputs in BF16 before summing, changing intermediate rounding.
+cvmm_use_fast_weighted_store = os.environ.get("CVMM_ENABLE_FAST_WEIGHTED_STORE", "0").lower() in ("1", "true", "yes", "on")
+cvmm_fast_weighted_store_max_top_k = int(os.environ.get("CVMM_FAST_WEIGHTED_STORE_MAX_TOP_K", "8"))
 cvmm_use_route_sum = os.environ.get("CVMM_DISABLE_ROUTE_SUM", "0").lower() not in ("1", "true", "yes", "on")
 cvmm_route_sum_max_input_dim = int(os.environ.get("CVMM_ROUTE_SUM_MAX_INPUT_DIM", "1024"))
 cvmm_route_sum_max_top_k = int(os.environ.get("CVMM_ROUTE_SUM_MAX_TOP_K", "8"))
@@ -99,7 +104,7 @@ def _cvmm_use_fast_single_expert_indexed_forward(device: torch.device) -> bool:
     return props.major == 8 and props.minor == 0
 
 def create_kernels():
-    global cvmm_backward_kernel3, cvmm_triton_call, cvmm_triton_into_call, cvmm_triton_accumulate_call, cvmm_triton_reduction_call, cvmm_group_routes_call, cvmm_route_sum_call, cvmm_expert_offsets_call, cvmm_grouped_backward_call, cvmm_grouped_backward_lowmem_call, cvmm_grouped_backward_weighted_w_call, cvmm_weighted_route_bwd_x_call, cvmm_weighted_reduce_call
+    global cvmm_backward_kernel3, cvmm_triton_call, cvmm_triton_into_call, cvmm_triton_accumulate_call, cvmm_triton_reduction_call, cvmm_group_routes_call, cvmm_route_sum_call, cvmm_expert_offsets_call, cvmm_grouped_backward_call, cvmm_grouped_backward_lowmem_call, cvmm_grouped_backward_weighted_w_call, cvmm_weighted_route_bwd_x_call, cvmm_weighted_store_call, cvmm_weighted_reduce_call
 
     if cvmm_triton_call is not None:
         return
@@ -248,6 +253,110 @@ def create_kernels():
             else:
                 tl.store(c_ptrs, c, mask=c_mask)
 
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8}, num_stages=3, num_warps=8),
+            triton.Config({"BLOCK_SIZE_M": 256, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}, num_stages=4, num_warps=4),
+            triton.Config({"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}, num_stages=4, num_warps=4),
+            triton.Config({"BLOCK_SIZE_M": 256, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8}, num_stages=3, num_warps=4),
+            triton.Config({"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}, num_stages=4, num_warps=4),
+            triton.Config({"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}, num_stages=4, num_warps=4),
+            triton.Config({"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}, num_stages=4, num_warps=4),
+            triton.Config({"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}, num_stages=4, num_warps=4),
+            triton.Config({"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}, num_stages=5, num_warps=2),
+            triton.Config({"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}, num_stages=5, num_warps=2),
+            triton.Config({"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}, num_stages=4, num_warps=4),
+        ],
+        key=["M", "N", "K", "dtype_id", "out_dtype_id", "allow_tf32"],
+    )
+    @triton.jit
+    def weighted_store_kernel(
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        index_ptr,
+        sel_ptr,
+        weight_ptr,
+        M,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        stride_am,
+        stride_ak,
+        stride_bo,
+        stride_bk,
+        stride_bn,
+        stride_cm,
+        stride_cn,
+        stride_index,
+        stride_sel,
+        stride_weight,
+        dtype_id: tl.constexpr,
+        out_dtype_id: tl.constexpr,
+        allow_tf32: tl.constexpr,
+        BLOCK_SIZE_M: tl.constexpr,
+        BLOCK_SIZE_N: tl.constexpr,
+        BLOCK_SIZE_K: tl.constexpr,
+        GROUP_SIZE_M: tl.constexpr,
+    ):
+        pid = tl.program_id(axis=0)
+
+        num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
+        num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+        num_pid_in_group = GROUP_SIZE_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_SIZE_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+        pid_m = first_pid_m + (pid % group_size_m)
+
+        offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
+        offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+        remap_m = tl.load(index_ptr + stride_index * offs_m)
+        sel_first = tl.load(sel_ptr + pid_m * BLOCK_SIZE_M * stride_sel)
+        sel_last = tl.load(sel_ptr + (min((pid_m + 1) * BLOCK_SIZE_M, M) - 1) * stride_sel)
+        sel_all = tl.load(sel_ptr + stride_sel * offs_m)
+        route_weight = tl.load(weight_ptr + remap_m * stride_weight)
+
+        for expert in range(sel_first, sel_last + 1):
+            offs_k = tl.arange(0, BLOCK_SIZE_K)
+            a_ptrs = a_ptr + remap_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+            b_ptrs = b_ptr + expert * stride_bo + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+            acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            for k_start in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+                k_mask = offs_k < K - k_start * BLOCK_SIZE_K
+                a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
+                b = tl.load(b_ptrs, mask=k_mask[:, None] & (offs_n[None, :] < N), other=0.0)
+                if dtype_id == 1:
+                    a = a.to(tl.float16)
+                    b = b.to(tl.float16)
+                elif dtype_id == 2:
+                    a = a.to(tl.bfloat16)
+                    b = b.to(tl.bfloat16)
+                acc += tl.dot(a, b, allow_tf32=allow_tf32)
+                a_ptrs += BLOCK_SIZE_K * stride_ak
+                b_ptrs += BLOCK_SIZE_K * stride_bk
+
+            if dtype_id == 1:
+                route_vals = acc.to(tl.float16).to(tl.float32)
+            elif dtype_id == 2:
+                route_vals = acc.to(tl.bfloat16).to(tl.float32)
+            else:
+                route_vals = acc
+            weighted = route_vals * route_weight[:, None].to(tl.float32)
+            if out_dtype_id == 1:
+                out_vals = weighted.to(tl.float16)
+            elif out_dtype_id == 2:
+                out_vals = weighted.to(tl.bfloat16)
+            else:
+                out_vals = weighted
+            c_ptrs = c_ptr + remap_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+            mask = ((pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M))[:, None] < M) & (sel_all[:, None] == expert) & (offs_n[None, :] < N)
+            tl.store(c_ptrs, out_vals, mask=mask)
 
     @triton.autotune(
         configs=[
@@ -1103,6 +1212,40 @@ def create_kernels():
         )
 
 
+    def cvmm_weighted_store_reduce(
+        x: torch.Tensor,
+        sel_index: torch.Tensor,
+        sel: torch.Tensor,
+        keys: torch.Tensor,
+        weights: torch.Tensor,
+        op_dtype: torch.dtype,
+        out_dtype: torch.dtype,
+    ):
+        x = x.flatten(end_dim=-2)
+        sel_shape = sel.shape
+        sel = sel.flatten()
+        sel_index = sel_index.flatten()
+        weights_flat = weights.flatten()
+        M = sel.shape[0]
+        O, K, N = keys.shape
+        scratch = torch.empty((M, N), device=x.device, dtype=out_dtype)
+        grid = lambda META: (
+            triton.cdiv(M, META['BLOCK_SIZE_M']) * triton.cdiv(N, META['BLOCK_SIZE_N']),
+        )
+        weighted_store_kernel[grid](
+            x, keys, scratch, sel_index, sel, weights_flat,
+            M, N, K,
+            x.stride(0), x.stride(1),
+            keys.stride(0), keys.stride(1), keys.stride(2),
+            scratch.stride(0), scratch.stride(1),
+            sel_index.stride(0), sel.stride(0), weights_flat.stride(0),
+            dtype_id=dtype_to_type_id(op_dtype),
+            out_dtype_id=dtype_to_type_id(out_dtype),
+            allow_tf32=False, #torch.backends.cuda.matmul.allow_tf32
+        )
+        return cvmm_route_sum(scratch, weights.shape[-1]).view(*sel_shape[:-1], N)
+
+
     def cvmm_weighted_reduce(src: torch.Tensor, weights: torch.Tensor):
         reduce_size = weights.shape[-1]
         n = src.shape[-1]
@@ -1616,6 +1759,7 @@ def create_kernels():
     cvmm_grouped_backward_lowmem_call = cvmm_grouped_backward_lowmem
     cvmm_grouped_backward_weighted_w_call = cvmm_grouped_backward_weighted_w
     cvmm_weighted_route_bwd_x_call = cvmm_weighted_route_bwd_x
+    cvmm_weighted_store_call = cvmm_weighted_store_reduce
     cvmm_weighted_reduce_call = cvmm_weighted_reduce
 
 # torch.library.define("mylib::cvmm_triton_backward", "(Tensor x, Tensor sel_index, Tensor sel, Tensor grads, int n_experts, ScalarType key_dtype, bool op_float16, Tensor out_index) -> Tensor")
@@ -1692,14 +1836,29 @@ class CVMM(torch.autograd.Function):
         if out_index is None:
             out_index = torch.tensor(-1, device=x.device)
 
-        res = cvmm_triton_call(x, sel_index, sel, keys, out_type, out_index, out_type)
+        use_fast_weighted_store = (
+            reduction_weight is not None and
+            out_index.numel() == 1 and
+            out_index == -1 and
+            cvmm_use_fast_weighted_store and
+            cvmm_weighted_store_call is not None and
+            x.is_cuda and
+            x.shape[:-1] == reduction_weight.shape and
+            reduction_weight.shape[-1] <= cvmm_fast_weighted_store_max_top_k and
+            out_type == torch.bfloat16
+        )
 
-        if reduction_weight is not None:
-            res = res.view(*reduction_weight.shape, res.shape[-1])
-            if cvmm_use_weighted_reduce and res.is_cuda and cvmm_weighted_reduce_call is not None:
-                res = cvmm_weighted_reduce_call(res, reduction_weight)
-            else:
-                res = (reduction_weight.unsqueeze(-2).type_as(res) @ res).squeeze(-2)
+        if use_fast_weighted_store:
+            res = cvmm_weighted_store_call(x, sel_index, sel, keys, reduction_weight, out_type, out_type)
+        else:
+            res = cvmm_triton_call(x, sel_index, sel, keys, out_type, out_index, out_type)
+
+            if reduction_weight is not None:
+                res = res.view(*reduction_weight.shape, res.shape[-1])
+                if cvmm_use_weighted_reduce and res.is_cuda and cvmm_weighted_reduce_call is not None:
+                    res = cvmm_weighted_reduce_call(res, reduction_weight)
+                else:
+                    res = (reduction_weight.unsqueeze(-2).type_as(res) @ res).squeeze(-2)
 
         ctx.op_type = out_type
         ctx.keys_type = keys.dtype
