@@ -137,10 +137,10 @@ def benchmark_graph(s: ExperimentShape, n_iters: int, *, summed_loss: bool = Fal
             else:
                 y.backward(grad)
 
-        return measure_graph_step(step, n_iters)
+        return measure_graph_step(step, n_iters, params)
 
 
-def measure_graph_step(step, n_iters: int):
+def measure_graph_step(step, n_iters: int, params=()):
     """Time a warmed training step on the caller's non-default CUDA stream."""
     for _ in range(3):
         step()
@@ -152,6 +152,10 @@ def measure_graph_step(step, n_iters: int):
     step()
     torch.cuda.synchronize()
     peak = torch.cuda.max_memory_allocated()
+    # CUDA graph capture uses a separate allocator pool. Drop eager gradients
+    # before graph entry releases cached blocks, especially for large banks.
+    for p in params:
+        p.grad = None
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
         step()

@@ -1869,8 +1869,20 @@ def _expert_schedule_kernel(sel, plan, routes, stride_sel, STEPS: tl.constexpr, 
         right = val <= target
         lo = tl.where(right, mid + 1, lo)
         hi = tl.where(right, hi, mid)
-    start = tl.min(lo, 0)
-    end = tl.max(lo, 0)
+    _schedule_expert(plan, expert, tl.min(lo, 0), tl.max(lo, 0), BM)
+
+
+@triton.jit
+def _schedule_from_offsets(offsets, plan, routes, BM: tl.constexpr):
+    expert = tl.program_id(0)
+    start = tl.load(offsets + expert)
+    end = tl.load(offsets + expert + 1, mask=expert + 1 < tl.num_programs(0), other=routes)
+    _schedule_expert(plan, expert, start, end, BM)
+
+
+@triton.jit
+def _schedule_expert(plan, expert, start, end, BM: tl.constexpr):
+    lane = tl.arange(0, 32)
     tl.store(plan + expert, end)
 
     # Expert e owns slots [e + floor(start / BM), e + floor(end / BM)].
@@ -1885,10 +1897,13 @@ def _expert_schedule_kernel(sel, plan, routes, stride_sel, STEPS: tl.constexpr, 
         tl.store(ptr + 3 * tile + 2, end, mask=tile < count)
 
 
-def _expert_schedule(sel, experts, block_m):
+def _expert_schedule(sel, experts, block_m, *, offsets=None):
     routes = sel.numel()
     num_tiles = routes // block_m + experts
     plan = torch.empty(experts + 3 * num_tiles, device=sel.device, dtype=torch.int32)
+    if offsets is not None:
+        _launch(_schedule_from_offsets, (experts,), (offsets, plan), routes, block_m, num_warps=1)
+        return plan
     flat = sel.flatten()
     _launch(
         _expert_schedule_kernel, (experts,), (flat, plan), routes, flat.stride(0), routes.bit_length(), block_m, num_warps=1
@@ -1904,7 +1919,7 @@ def _expert_matmul_tile(
     OP: tl.constexpr, FAN_IN: tl.constexpr, WIDE: tl.constexpr,
     SCALAR: tl.constexpr, EVEN_K: tl.constexpr, SHORT_K: tl.constexpr,
     ROUTES_PER_X: tl.constexpr, ONE_COL: tl.constexpr,
-    SUM_ROUTES: tl.constexpr, EVEN_N: tl.constexpr,
+    SUM_ROUTES: tl.constexpr, EVEN_N: tl.constexpr, GROUPED_IN: tl.constexpr, GROUPED_OUT: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):
     rows = base + tl.arange(0, BM)
@@ -1914,7 +1929,11 @@ def _expert_matmul_tile(
         dest = idx
     else:
         dest = tl.load(out_index + rows * stride_o, mask=valid, other=0).to(tl.int32)
-    src = idx // FAN_IN
+    # Between the two projections of an FFN, rows are already in expert
+    # order. Only the token side of the product needs an indirect index.
+    src = rows if GROUPED_IN else idx // FAN_IN
+    if GROUPED_OUT:
+        dest = rows
     if WIDE:
         src = src.to(tl.int64)
         dest = dest.to(tl.int64)
@@ -1979,6 +1998,7 @@ def _expert_matmul_kernel(
     SCALAR: tl.constexpr, EVEN_K: tl.constexpr, SHORT_K: tl.constexpr,
     ROUTES_PER_X: tl.constexpr, ONE_COL: tl.constexpr, FLAT_GRID: tl.constexpr,
     SUM_ROUTES: tl.constexpr, EVEN_N: tl.constexpr, HALF: tl.constexpr,
+    GROUPED_IN: tl.constexpr, GROUPED_OUT: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):
     # For direct accumulation, keep one strip of the result hot across
@@ -2007,7 +2027,7 @@ def _expert_matmul_kernel(
             N, K, stride_am, stride_ak, stride_be, stride_bk, stride_bn,
             stride_om, stride_on, stride_i, stride_o, stride_xm, stride_xn, stride_g,
             OP, FAN_IN, WIDE, SCALAR, EVEN_K, SHORT_K, ROUTES_PER_X, ONE_COL,
-            SUM_ROUTES, EVEN_N, BM // 2, BN, BK,
+            SUM_ROUTES, EVEN_N, GROUPED_IN, GROUPED_OUT, BM // 2, BN, BK,
         )
     else:
         _expert_matmul_tile(
@@ -2015,7 +2035,7 @@ def _expert_matmul_kernel(
             N, K, stride_am, stride_ak, stride_be, stride_bk, stride_bn,
             stride_om, stride_on, stride_i, stride_o, stride_xm, stride_xn, stride_g,
             OP, FAN_IN, WIDE, SCALAR, EVEN_K, SHORT_K, ROUTES_PER_X, ONE_COL,
-            SUM_ROUTES, EVEN_N, BM, BN, BK,
+            SUM_ROUTES, EVEN_N, GROUPED_IN, GROUPED_OUT, BM, BN, BK,
         )
 
 
@@ -2025,7 +2045,8 @@ def _expert_dw_kernel(
     stride_xr, stride_xm, stride_yr, stride_yn, stride_we, stride_wm, stride_wn,
     stride_i, stride_r, stride_g,
     OP: tl.constexpr, FAN_IN: tl.constexpr, WIDE: tl.constexpr,
-    SCALAR: tl.constexpr, SPLIT: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BR: tl.constexpr,
+    SCALAR: tl.constexpr, SPLIT: tl.constexpr, GROUPED_K: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BR: tl.constexpr,
 ):
     m = tl.program_id(0) * BM + tl.arange(0, BM)
     n = tl.program_id(1) * BN + tl.arange(0, BN)
@@ -2052,6 +2073,13 @@ def _expert_dw_kernel(
         else:
             route = tl.load(route_index + rows * stride_r, mask=active, other=0).to(tl.int32)
         iy = route // FAN_IN
+        if GROUPED_K:
+            # The up projection gathers X, the down projection gathers dY.
+            if gate is None:
+                ix = route // GROUPED_K
+                iy = rows
+            else:
+                ix = rows
         if WIDE:
             ix = ix.to(tl.int64)
             iy = iy.to(tl.int64)
@@ -2062,7 +2090,9 @@ def _expert_dw_kernel(
         else:
             grad = tl.load(dy + iy[:, None] * stride_yr + n[None, :] * stride_yn,
                            mask=active[:, None] & (n[None, :] < N), other=0.)
-        if gate is not None:
+        # The grouped FFN has already scaled the hidden operand while
+        # reconstructing GELU. Standalone projections scale dY here.
+        if gate is not None and not GROUPED_K:
             weight = tl.load(gate + route * stride_g, mask=active, other=0.)
             grad = grad.to(OP) * weight.to(OP)[:, None]
         acc = tl.dot(xv.to(OP), grad.to(OP), acc, allow_tf32=False)
@@ -2084,7 +2114,7 @@ def _repeat_columns_kernel(src, dst, rows, n, BM: tl.constexpr, BN: tl.constexpr
              mask=(m[:, None] < rows) & (col[None, :] < n), eviction_policy="evict_first")
 
 
-def _expert_dw(x, dy, keys, index, out_index, plan, weights, op):
+def _expert_dw(x, dy, keys, index, out_index, plan, weights, op, *, grouped_k=0):
     experts, m, n = keys.shape
     # Give Dynamo an explicit 2D view, including for dynamic token counts.
     x = x.reshape(-1, m)
@@ -2105,14 +2135,23 @@ def _expert_dw(x, dy, keys, index, out_index, plan, weights, op):
             and _capability(x.device) == (8, 0)):
         br = 128
     stages = 3
+    warps = 4
     # A short reduction cannot fill a deep pipeline. Use more output
     # blocks and spend fewer registers on each one.
     if index.numel() <= 48 * experts and m >= 128 and n >= 128:
-        if m >= n:
-            bn = 64
+        if (min(m, n) == 128 and max(m, n) >= 2048
+                and x.dtype == dy.dtype == torch.bfloat16 and dy.stride(1) == 1
+                and op == tl.bfloat16 and _capability(x.device) == (8, 0)):
+            # A single tile spans the hidden dimension. Double the other
+            # dimension to amortize the gather across eight warps.
+            bm, bn = (256, 128) if m > n else (128, 256)
+            br, warps = 32, 8
         else:
-            bm = 64
-        stages = 2
+            if m >= n:
+                bn = 64
+            else:
+                bm = 64
+            stages = 2
     if dy.stride(1) == 0 and gate is not None:
         if m <= 64:
             bn = 64
@@ -2141,7 +2180,7 @@ def _expert_dw(x, dy, keys, index, out_index, plan, weights, op):
         index.stride(0), 0 if out_index is None else out_index.stride(0),
         0 if gate is None else gate.stride(0),
         op, 1 if weights is None else weights.shape[-1], _wide_rows(x) or _wide_rows(dy),
-        dy.stride() == (0, 0), split, bm, bn, br, num_warps=4, num_stages=stages,
+        dy.stride() == (0, 0), split, grouped_k, bm, bn, br, num_warps=warps, num_stages=stages,
     )
     if split > 1:
         dw = dw.sum(0).to(keys.dtype)
@@ -2159,7 +2198,8 @@ def _expert_dw(x, dy, keys, index, out_index, plan, weights, op):
 
 
 def _expert_matmul(a, b, out, index, out_index, plan, bm, op, *,
-                   x=None, gate=None, dgate=None, fan_in=1, split=False, sum_routes=1):
+                   x=None, gate=None, dgate=None, fan_in=1, split=False, sum_routes=1,
+                   grouped_in=False, grouped_out=False):
     experts, k, n = b.shape
     tiles = plan[experts:]
     if bm == 256:
@@ -2183,13 +2223,43 @@ def _expert_matmul(a, b, out, index, out_index, plan, bm, op, *,
     elif short_k:
         bn = 128
         bk, stages = (64, 2) if _capability(a.device) == (8, 0) else (32, 3)
+    static_k = k if short_k or (k == 128 and n >= 768 and bm == 128) else 0
+    warps = 4
+    if (op == tl.bfloat16 and a.dtype == torch.bfloat16 and b.dtype == torch.float32
+            and a.stride(1) == 1 and (b.stride(1) == 1 or b.stride(2) == 1)
+            and _capability(a.device) == (8, 0)):
+        # Specialize common loop trip counts. For the up projection a
+        # wide tile reuses each gathered input across 256 hidden units.
+        # Its transposed counterpart can instead load longer runs of K.
+        if bm == 128 and k in (768, 1024, 2048) and n <= 512 and n % 128 == 0:
+            static_k = k
+            bn, bk, stages = 128, 32, 3
+            if k == 2048:
+                if b.stride(1) == 1:
+                    bk, stages = 64, 2
+                elif n % 256 == 0:
+                    bn, warps = 256, 8
+            elif n >= 256:
+                stages = 4
+        elif bm == 64 and k == 4096 and n <= 512 and n % 128 == 0:
+            if n % 256 == 0 and b.stride(2) == 1:
+                bn, bk, stages, warps = 256, 32, 3, 8
+            else:
+                stages = 2
+            static_k = k
+        elif k in (128, 256, 512) and n >= 768:
+            static_k = k
+            if bm == 64:
+                if b.stride(1) == 1:
+                    bk, stages = 64, 3
+                elif n % 256 == 0:
+                    bn, warps, stages = 256, 8, 3
     cols, tiles_m = triton.cdiv(n, bn), tiles.numel() // 3
     flat_grid = tiles_m > 65535
     if sum_routes > 1:
         grid = (tiles_m, cols)
     else:
         grid = (cols * tiles_m,) if flat_grid else (cols, tiles_m)
-    static_k = k if short_k or (k == 128 and n >= 768 and bm == 128) else 0
     half_tile = bm == 128 and 128 <= k <= 512 and n >= 1024
     _launch(
         _expert_matmul_kernel, grid, (a, b, out, index, out_index, tiles, x, gate, dgate), n, k,
@@ -2199,8 +2269,8 @@ def _expert_matmul(a, b, out, index, out_index, plan, bm, op, *,
         op, fan_in, _wide_rows(a) or _wide_rows(out) or _wide_rows(x),
         a.stride() == (0, 0), k % bk == 0, static_k,
         1 if x is None else index.numel() // x.shape[0], n <= bn and not split,
-        flat_grid, sum_routes, n % bn == 0, half_tile, bm, bn, bk,
-        num_warps=4, num_stages=stages,
+        flat_grid, sum_routes, n % bn == 0, half_tile, grouped_in, grouped_out, bm, bn, bk,
+        num_warps=warps, num_stages=stages,
     )
 
 
@@ -2224,7 +2294,7 @@ def _combine_kernel(
 
 
 def _project_reduce(a, b, index, out_index, plan, bm, op, shape, dtype, weights=None, *,
-                    x=None, dgate=None, grad_fan_in=1):
+                    x=None, dgate=None, grad_fan_in=1, grouped_in=False):
     # Split the output features, never the reduction. Each route is computed
     # once and the final sum keeps a single FP32 accumulator per element.
     a = a.flatten(end_dim=-2)
@@ -2244,12 +2314,12 @@ def _project_reduce(a, b, index, out_index, plan, bm, op, shape, dtype, weights=
         and not torch.are_deterministic_algorithms_enabled()
     ):
         acc = torch.zeros((tokens, n), device=a.device, dtype=torch.float32)
-        _expert_matmul(a, b, acc, index, None, plan, bm, op, sum_routes=fan_in)
+        _expert_matmul(a, b, acc, index, None, plan, bm, op, sum_routes=fan_in, grouped_in=grouped_in)
         return acc.to(dtype).view(shape)
     out = torch.empty(shape, device=a.device, dtype=dtype)
     flat = out.view(-1, n)
     if fan_in == 1 and weights is None:
-        _expert_matmul(a, b, flat, index, out_index, plan, bm, op)
+        _expert_matmul(a, b, flat, index, out_index, plan, bm, op, grouped_in=grouped_in)
         return out
     if weights is not None:
         weights = weights.reshape(tokens, fan_in)
@@ -2274,6 +2344,7 @@ def _project_reduce(a, b, index, out_index, plan, bm, op, shape, dtype, weights=
         _expert_matmul(
             a, b if chunk == n else b[:, :, start:stop], buf, index, out_index, plan, bm, op,
             x=None if x is None else x[:, start:stop], dgate=dgate, fan_in=grad_fan_in, split=chunk < n,
+            grouped_in=grouped_in,
         )
         grid = (triton.cdiv(tokens, 8), triton.cdiv(width, 256))
         _launch(
@@ -2763,7 +2834,8 @@ def _route_histogram(sel, raw, counts, routes, experts, B: tl.constexpr, E: tl.c
     group = tl.program_id(0)
     row = group * B + tl.arange(0, B)
     ids = tl.load(sel + row, mask=row < routes, other=-1).to(tl.int32)
-    tl.store(raw + row, ids, mask=row < routes)
+    if raw is not None:
+        tl.store(raw + row, ids, mask=row < routes)
     # Negative IDs are ignored by histogram. Count only valid routes, so
     # the global prefix also checks the user-supplied number of experts.
     hist = tl.histogram(tl.where(ids < experts, ids, -1), E)
@@ -2795,7 +2867,7 @@ def _route_scatter(raw, counters, offsets, sorted_ids, route_idx, token_idx,
                    routes, experts, B: tl.constexpr, E: tl.constexpr, K: tl.constexpr,
                    R: tl.constexpr, SHIFT: tl.constexpr):
     row = tl.program_id(0) * R + tl.arange(0, R)
-    ids = tl.load(raw + row, mask=row < routes, other=-1)
+    ids = tl.load(raw + row, mask=row < routes, other=-1).to(tl.int32)
     valid = (ids >= 0) & (ids < experts)
     start = tl.load(offsets + ids, mask=valid, other=0)
     group = tl.program_id(0) // (B // R)
@@ -2807,7 +2879,8 @@ def _route_scatter(raw, counters, offsets, sorted_ids, route_idx, token_idx,
         tl.store(route_idx + pos, row | (ids << SHIFT), mask=valid)
     else:
         tl.store(route_idx + pos, row, mask=valid)
-        tl.store(sorted_ids + pos, ids, mask=valid)
+        if sorted_ids is not None:
+            tl.store(sorted_ids + pos, ids, mask=valid)
         if token_idx is not None:
             tl.store(token_idx + pos, row // K, mask=valid)
 
@@ -2824,7 +2897,7 @@ def _route_unpack(route_idx, sorted_ids, token_idx, routes, K: tl.constexpr, SHI
         tl.store(token_idx + pos, row // K, mask=valid)
 
 
-def _count_routes(sel, n_experts, weights, route_input):
+def _count_routes(sel, n_experts, weights, route_input, *, plan_bm=0):
     routes = sel.numel()
     block = 2048 if routes <= 524288 else (4096 if routes <= 2**22 else 8192)
     groups = triton.cdiv(routes, block)
@@ -2832,13 +2905,15 @@ def _count_routes(sel, n_experts, weights, route_input):
     bins = max(128, triton.next_power_of_2(n_experts))
     counts = torch.empty((groups, bins), device=sel.device, dtype=torch.int32)
     offsets = counts.new_empty(bins + 1)
-    raw = counts.new_empty(sel.shape)
-    sorted_ids = torch.empty_like(raw)
+    # The paired FFN only consumes a permutation and the tile schedule.
+    # The prefix scan already found every boundary needed by that schedule.
+    raw = None if plan_bm else counts.new_empty(sel.shape)
+    sorted_ids = None if plan_bm else torch.empty_like(raw)
     route_idx = counts.new_empty(routes)
     token_idx = None if route_input else torch.empty_like(route_idx)
     k = 1 if route_input else sel.shape[-1]
-    shift = (routes - 1).bit_length() if routes >= 131072 else 0
-    scatter_block = 512 if shift else 128
+    shift = (routes - 1).bit_length() if not plan_bm and routes >= 131072 else 0
+    scatter_block = 512 if routes >= 131072 else 128
     _launch(_route_histogram, (groups,), (sel, raw, counts), routes, n_experts, block, bins)
     _launch(
         _route_group_offsets, (bins // per_scan,), (counts, offsets),
@@ -2847,11 +2922,243 @@ def _count_routes(sel, n_experts, weights, route_input):
     _launch(_route_expert_offsets, (1,), (offsets,), routes, bins)
     torch._assert_async(offsets[-1], "Expert ID outside [0, n_experts)")
     _launch(
-        _route_scatter, (triton.cdiv(routes, scatter_block),), (raw, counts, offsets, sorted_ids, route_idx, token_idx),
+        _route_scatter, (triton.cdiv(routes, scatter_block),),
+        (sel if raw is None else raw, counts, offsets, sorted_ids, route_idx, token_idx),
         routes, n_experts, block, bins, k, scatter_block, shift,
     )
+    if plan_bm:
+        return route_idx, _expert_schedule(sel, n_experts, plan_bm, offsets=offsets)
     if shift:
         _launch(_route_unpack, (triton.cdiv(routes, 1024),), (route_idx, sorted_ids, token_idx), routes, k, shift)
     if route_input:
         return CVMMSel(raw, sorted_ids, route_idx, None, weights)
     return CVMMSel(raw, sorted_ids, token_idx, route_idx, weights)
+
+
+@triton.jit
+def _topk_softmax_kernel(logits, weights, ids, E: tl.constexpr, K: tl.constexpr,
+                         BE: tl.constexpr, BK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.arange(0, BE)
+    vals = tl.load(logits + row * E + col, mask=col < E, other=-float("inf")).to(tl.float32)
+    # BF16 converts exactly to FP32 with the low 16 bits clear. Map the
+    # high half to signed integer order and break ties by lower expert ID.
+    # A single warp max then finds both the value and its index.
+    bits = vals.to(tl.int32, bitcast=True)
+    bits = tl.where(vals == 0.0, 0, bits)
+    bits = tl.where(vals != vals, 0x7fc00000, bits)
+    key = tl.where(bits < 0, bits ^ 0x7fff0000, bits) | (65535 - col)
+    key = tl.where(col < E, key, -2147483648)
+    lane = tl.arange(0, BK)
+    selected = tl.full((BK,), -2147483648, tl.int32)
+    for i in tl.static_range(K):
+        best = tl.max(key, 0)
+        key = tl.where(key == best, -2147483648, key)
+        selected = tl.where(lane == i, best, selected)
+
+    expert = 65535 - (selected & 65535)
+    unpacked = tl.where(selected < 0, selected ^ 0x7fff0000, selected) & -65536
+    scores = tl.where(lane < K, unpacked.to(tl.float32, bitcast=True), -float("inf"))
+    probs = tl.exp(scores - tl.max(scores, 0))
+    probs = probs / tl.sum(probs, 0)
+    tl.store(weights + row * K + lane, probs, mask=lane < K)
+    tl.store(ids + row * K + lane, expert, mask=lane < K)
+
+
+@triton.jit
+def _topk_softmax_backward(weights, ids, grad, out, rows, E: tl.constexpr, K: tl.constexpr,
+                           BK: tl.constexpr, B: tl.constexpr):
+    row = tl.program_id(0) * B + tl.arange(0, B)
+    lane = tl.arange(0, BK)
+    pos = row[:, None] * K + lane[None, :]
+    valid = (row[:, None] < rows) & (lane[None, :] < K)
+    w = tl.load(weights + pos, mask=valid, other=0.)
+    g = tl.load(grad + pos, mask=valid, other=0.)
+    expert = tl.load(ids + pos, mask=valid, other=0)
+    dx = w * (g - tl.sum(g * w, 1)[:, None])
+    tl.store(out + row[:, None] * E + expert, dx, mask=valid)
+
+
+class _TopKSoftmax(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logits, k):
+        experts = logits.shape[-1]
+        rows = logits.numel() // experts
+        shape = (*logits.shape[:-1], k)
+        weights = logits.new_empty(shape, dtype=torch.float32)
+        ids = logits.new_empty(shape, dtype=torch.int32)
+        _launch(
+            _topk_softmax_kernel, (rows,), (logits, weights, ids),
+            experts, k, triton.next_power_of_2(experts), triton.next_power_of_2(k), num_warps=1,
+        )
+        ctx.save_for_backward(weights, ids)
+        ctx.experts = experts
+        return weights, ids
+
+    @staticmethod
+    def backward(ctx, grad, _):
+        weights, ids = ctx.saved_tensors
+        k = ids.shape[-1]
+        rows = ids.numel() // k
+        dx = weights.new_zeros((*ids.shape[:-1], ctx.experts), dtype=torch.bfloat16)
+        _launch(
+            _topk_softmax_backward, (triton.cdiv(rows, 64),), (weights, ids, grad.contiguous(), dx),
+            rows, ctx.experts, k, triton.next_power_of_2(k), 64,
+        )
+        return dx, None
+
+
+def cvmm_topk(logits: torch.Tensor, k: int):
+    """Return FP32 softmax weights and int32 expert IDs for the top k logits.
+
+    For gates renormalized after top-k, softmax needs only the winning logits.
+    The BF16 fast path favors the lower expert ID when logits tie.
+    """
+    if (logits.is_cuda and logits.dtype == torch.bfloat16 and logits.is_contiguous()
+            and logits.ndim >= 1 and 1 <= k <= min(logits.shape[-1], 16)
+            and logits.shape[-1] <= 1024 and 0 < logits.numel() < 2**31
+            and _capability(logits.device)[0] >= 8):
+        return _TopKSoftmax.apply(logits, k)
+    values, ids = logits.topk(k, dim=-1)
+    return torch.softmax(values.float(), dim=-1), ids.int()
+
+
+@triton.jit
+def _gelu_gate_backward(v, dh, route, gate, h, dg, rows, width,
+                        NEED_DV: tl.constexpr, B: tl.constexpr, H: tl.constexpr):
+    # Rebuild the activation for dW while computing the gate gradient and
+    # applying the exact GELU derivative. Each program owns complete rows.
+    row = tl.program_id(0) * B + tl.arange(0, B)
+    col = tl.arange(0, H)
+    valid = row < rows
+    r = tl.load(route + row, mask=valid, other=0)
+    mask = valid[:, None] & (col[None, :] < width)
+    pos = row[:, None] * width + col[None, :]
+    value = tl.load(v + pos, mask=mask, other=0.).to(tl.float32)
+    if dh is not None:
+        grad = tl.load(dh + pos, mask=mask, other=0.)
+    cdf = 0.5 * (1. + tl.erf(value * 0.7071067811865476))
+    activation = value * cdf
+    if h is not None or NEED_DV:
+        weights = tl.load(gate + r, mask=valid, other=0.)
+    if h is not None:
+        # dW = (gate * GELU(v)).T @ dY. Scale each hidden row once,
+        # before BF16 rounding, instead of scaling dY in every dW tile.
+        tl.store(h + pos, activation * weights.to(tl.float32)[:, None], mask=mask)
+    if dg is not None:
+        dot = tl.sum(activation.to(tl.bfloat16).to(tl.float32) * grad.to(tl.float32), 1)
+        tl.store(dg + r, dot, mask=valid)
+    if NEED_DV:
+        deriv = cdf + (value * 0.3989422804014327) * tl.exp(-0.5 * value * value)
+        scaled = (grad * weights.to(tl.bfloat16)[:, None]).to(tl.bfloat16)
+        # This private gradient buffer is dead once its rows have been
+        # consumed here. Reuse it for the input to the up projection's backward.
+        tl.store(dh + pos, scaled.to(tl.float32) * deriv, mask=mask)
+
+
+def _grouped_up(x, w, route, plan, bm, k):
+    out = x.new_empty((route.numel(), w.shape[-1]))
+    _expert_matmul(x.reshape(-1, w.shape[1]), w, out, route, None, plan, bm, tl.bfloat16,
+                   fan_in=k, grouped_out=True)
+    return out
+
+
+# Separate autograd nodes let PyTorch free the preactivation and the down
+# projection's temporary tensors before allocating the up weight gradient.
+class _GroupedUp(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, route, plan, bm, k):
+        ctx.save_for_backward(x, w, route, plan)
+        ctx.bm, ctx.k = bm, k
+        return _grouped_up(x, w, route, plan, bm, k)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, w, route, plan = ctx.saved_tensors
+        dx = dw = None
+        if ctx.needs_input_grad[0]:
+            dx = _project_reduce(grad, w.transpose(1, 2), route, None, plan, ctx.bm,
+                                 tl.bfloat16, x.shape, x.dtype, grouped_in=True)
+        if ctx.needs_input_grad[1]:
+            dw = _expert_dw(x, grad, w, route, None, plan, None, tl.bfloat16, grouped_k=ctx.k)
+        return dx, dw, None, None, None, None
+
+
+class _GroupedGeluDown(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, v, w, gate, route, plan, bm, x, w_up):
+        # For recomputation, keep references to the inputs _GroupedUp
+        # already saves. The gradient still flows through v alone.
+        ctx.save_for_backward(v if x is None else None, w, gate, route, plan, x, w_up)
+        ctx.bm = bm
+        return _project_reduce(
+            torch.nn.functional.gelu(v), w, route, None, plan, bm, tl.bfloat16,
+            (*gate.shape[:-1], w.shape[2]), v.dtype, gate, grouped_in=True,
+        )
+
+    @staticmethod
+    def backward(ctx, grad):
+        v, w, gate, route, plan, x, w_up = ctx.saved_tensors
+        need_v, need_w, need_gate = ctx.needs_input_grad[:3]
+        k = gate.shape[-1]
+        if v is None:
+            v = _grouped_up(x, w_up, route, plan, ctx.bm, k)
+        dh = dw = None
+        if need_v or need_gate:
+            dh = torch.empty_like(v)
+            _expert_matmul(grad.reshape(-1, w.shape[-1]), w.transpose(1, 2), dh, route,
+                           None, plan, ctx.bm, tl.bfloat16, fan_in=k, grouped_out=True)
+        h = torch.empty_like(v) if need_w else None
+        dv = dh if need_v else None
+        dg = torch.empty_like(gate) if need_gate else None
+        rows, width = v.shape
+        bh = triton.next_power_of_2(width)
+        block = 1024 // bh
+        _launch(
+            _gelu_gate_backward, (triton.cdiv(rows, block),),
+            (v, dh, route, gate, h, dg), rows, width, need_v, block, bh,
+        )
+        del dh, v
+        if need_w:
+            dw = _expert_dw(h, grad, w, route, None, plan, gate, tl.bfloat16, grouped_k=k)
+        return dv, dw, dg, None, None, None, None, None
+
+
+def cvmm_ffn(x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
+             w_up: torch.Tensor, w_down: torch.Tensor, *, recompute: bool = False):
+    """Apply a routed GELU FFN, combining the down projection with the supplied gate weights.
+
+    ids and weights have shape (*x.shape[:-1], top_k). The expert banks
+    have shapes (experts, input, hidden) and (experts, hidden, output).
+    On the grouped BF16 path, recompute=True rebuilds the preactivation
+    in backward, saving two bytes per route per hidden unit.
+    """
+    experts, d, hidden = w_up.shape
+    if (ids.shape != weights.shape or ids.shape[:-1] != x.shape[:-1]
+            or x.shape[-1] != d or w_down.shape[:2] != (experts, hidden)):
+        raise ValueError("Inconsistent MoE input, routing or expert weight shapes")
+    rows = ids.numel()
+    k = ids.shape[-1]
+    if (cvmm_use_expert_schedule and cvmm_use_triton_expert_offsets
+            and cvmm_use_route_sum and cvmm_use_weighted_reduce and not cvmm_use_fast_weighted_store
+            and x.is_cuda and _capability(x.device)[0] >= 8
+            and x.dtype == torch.bfloat16 and get_dtype() == torch.bfloat16
+            and w_up.dtype in (torch.float32, torch.bfloat16) and w_down.dtype in (torch.float32, torch.bfloat16)
+            and weights.dtype in (torch.float32, torch.bfloat16)
+            and 0 < experts <= 65535 and 0 < hidden <= 1024 and d > 0 and w_down.shape[2] > 0
+            and 0 < rows < 2**30 and rows * hidden < 2**31):
+        # Keep just the route permutation. Token IDs are route IDs divided by k.
+        bm = 64 if rows < 64 * experts else 128
+        if _can_count_routes(ids, experts):
+            route, plan = _count_routes(ids, experts, None, True, plan_bm=bm)
+        else:
+            sel = cvmm_prepare_sel2(ids, route_input=True)
+            route = sel.sel_index
+            plan = _expert_schedule(sel.sel, experts, bm)
+        v = _GroupedUp.apply(x, w_up, route, plan, bm, k)
+        return _GroupedGeluDown.apply(v, w_down, weights.contiguous(), route, plan, bm,
+                                      x.detach() if recompute else None, w_up.detach() if recompute else None)
+
+    sel = cvmm_prepare_sel2(ids, n_experts=experts)
+    h = torch.nn.functional.gelu(cvmm(x, sel, w_up))
+    return cvmm(h, cvmm_prepare_sel2(sel, weights, route_input=True), w_down)

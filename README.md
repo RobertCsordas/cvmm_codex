@@ -3,11 +3,11 @@
 Conditional vector-matrix multiplication kernels for MoE-style projections. Used by [MoEUT](https://github.com/RobertCsordas/moeut) and [σ-MoE](https://github.com/RobertCsordas/moe_layer/blob/master/triton_src/moe_layer/cvmm.py).
 This is a vibe-optimized version of the kernel using Codex 6.3. Should be used with caution.
 
-On **PG199**, CVMM ran **3.58×** as fast as the
+On **PG199**, CVMM ran **4.11×** as fast as the
 [original Triton implementation](https://github.com/RobertCsordas/cvmm/blob/c79ed8c2aea65bca8b1539fe11b68d3beb45dd69/cvmm_triton.py)
 across ten BF16 MoE feed-forward layers, including routing, both projections,
 GELU and backward with dense gradients. Across 24 isolated projections the
-speedup was **3.81×**. See the [results](#benchmarks) and
+speedup was **3.85×**. See the [results](#benchmarks) and
 [benchmark commands](#running-the-benchmarks).
 
 The kernels are tuned primarily for NVIDIA DRIVE-PG199-PROD (32 GiB, SM80)
@@ -19,6 +19,45 @@ V100 (Volta, SM70) is the oldest target. It automatically uses the legacy
 kernels. On Volta with PyTorch 2.2 or newer, CVMM's existing guard rejects
 CUDA autocast. Use FP32 with autocast disabled on a Volta-compatible PyTorch
 and Triton installation. This revision has yet to be tested on a physical V100.
+
+## Training a GELU MoE layer
+
+Use `cvmm_topk` for a router that normalizes its selected weights to sum
+to one. Pass those weights and expert IDs to `cvmm_ffn` for the paired
+projections. Here `x` is a BF16 tensor of shape `[batch, tokens, width]`,
+`gate` is `[width, experts]`, and the FP32 expert banks are
+`[experts, width, hidden]` and `[experts, hidden, width]`.
+
+```python
+import torch
+from cvmm import cvmm_topk, cvmm_ffn
+
+with torch.autocast("cuda", torch.bfloat16):
+    weights, ids = cvmm_topk(x @ gate, k=8)
+    y = cvmm_ffn(x, ids, weights, w_up, w_down)
+```
+
+`cvmm_topk` computes softmax over just the selected logits and returns
+FP32 weights and int32 IDs. On SM80 and newer, contiguous BF16 logits
+with up to 1,024 experts and top-k up to 16 use a single warp per token.
+Equal scores favor the lower expert ID on this path. A tie at the cutoff
+can therefore select a different expert from PyTorch's `topk`. Other
+layouts use PyTorch.
+
+If your router uses a different weighting rule, pass its IDs and weights
+directly to `cvmm_ffn`. It applies your weights as given. The BF16 fast
+path keeps hidden activations in expert order and shares one schedule
+across both projections. Backward reconstructs GELU values while computing
+the gate gradient and GELU derivative. By default the preactivation
+is the only hidden tensor saved for backward. Hidden widths above 1,024,
+other precisions and older GPUs use the two individual projections below.
+
+When several layers need to keep their activations live, use
+`cvmm_ffn(x, ids, weights, w_up, w_down, recompute=True)` inside the same
+autocast context. On the grouped BF16 path this saves
+`2 * ids.numel() * w_up.shape[-1]` bytes per layer by repeating the up
+projection during backward. It reuses the original route permutation and
+tile schedule. The two-projection fallback ignores this option.
 
 ## Preparing a selector
 
@@ -55,13 +94,22 @@ Passing raw IDs directly to `cvmm` already supplies the expert count internally.
 
 ## How the kernels work
 
-A GPU kernel builds a list of tiles from the sorted expert IDs. Each tile
-handles one expert. The wide projections can switch to a smaller matrix
-multiply for a partially occupied final tile. Forward and backward generally
-share one schedule. On SM80, narrow SwitchHead value projections can use
-larger tiles for forward.
+The paired FFN builds its tiles directly from the counting sort's prefix
+sums when available, skipping the sorted ID array and a search for each
+expert's boundaries. Individual projections use the sorted IDs to build
+the same schedule. Each tile handles one expert. The wide projections can
+switch to a smaller matrix multiply for a partially occupied final tile.
+Forward and backward generally share one schedule. On SM80, narrow
+SwitchHead value projections can use larger tiles for forward.
 
-- The input-gradient kernel also computes requested gate gradients.
+- On SM80, the BF16 kernels specialize loop lengths for common model widths.
+  At width 2,048, one up-projection tile can reuse its gathered inputs
+  across 256 hidden units.
+- For the paired FFN, the down-weight gradient scales each hidden row
+  by its gate while rebuilding GELU. This moves the multiplication out of
+  the matrix product's inner loop and changes where BF16 rounding occurs.
+  The gate gradient uses the unscaled activation.
+- For individual projections, the input-gradient kernel also computes requested gate gradients.
   The weight-gradient kernel gathers both operands directly. It runs after
   the input-gradient scratch buffer is released. Long reductions with few
   experts can split work across SMs with up to 8 MiB of FP32 partial sums.
@@ -102,9 +150,10 @@ equal weight in the geometric mean. Measurements are from 2026-12-25.
 
 | GPU | BF16 workload | Shapes | Geometric mean speedup | Range |
 | --- | --- | ---: | ---: | ---: |
-| PG199 | Full MoE FFN | 10 | **3.580×** | 2.77–4.29× |
-| PG199 | Projections | 24 | **3.813×** | 2.36–4.66× |
-| PG199 | Projections, widths 1024 and 2048 | 16 | **3.752×** | 2.36–4.66× |
+| PG199 | Full MoE FFN | 10 | **4.105×** | 3.75–4.65× |
+| PG199 | Full MoE FFN with the same PyTorch router | 10 | **3.701×** | 2.89–4.46× |
+| PG199 | Projections | 24 | **3.855×** | 2.36–4.70× |
+| PG199 | Projections, widths 1024 and 2048 | 16 | **3.792×** | 2.36–4.70× |
 | RTX 3090 | Projections | 24 | **2.339×** | 1.56–2.98× |
 
 ### Running the benchmarks
@@ -119,6 +168,16 @@ per-shape timings, speedups and peak memory.
 # Compare all 10 MoE layers, then all 24 projections
 python3 benchmark_original.py --repo ../cvmm --ffn
 python3 benchmark_original.py --repo ../cvmm
+
+# Use the same PyTorch router for both layers
+python3 benchmark_original.py --repo ../cvmm --ffn --torch-router
+
+# Measure memory held between forward and backward
+python3 benchmark_original.py --repo ../cvmm --ffn --retained
+
+# Repeat with the optional memory-saving mode, then time it
+python3 benchmark_original.py --repo ../cvmm --ffn --retained --recompute
+python3 benchmark_ffn_moe.py cvmm 10 --graph --recompute
 
 # Isolate switch_v_2048_h32
 python3 benchmark_original.py --repo ../cvmm --shape-index 14
@@ -140,27 +199,44 @@ and cannot reproduce the upstream baseline.
 
 ### Full FFN results
 
-These PG199 measurements include router logits, softmax, top-8 selection,
-weight normalization, both projections, GELU and backward. Both versions
-reuse the up projection's route permutation for the weighted down projection.
+These PG199 measurements include router logits, normalized top-8 selection,
+both projections, GELU and backward. The benchmark pairs the original
+projections with a PyTorch router that applies softmax over all experts,
+selects the top eight and renormalizes. The current layer uses `cvmm_topk`
+and `cvmm_ffn`. Both reuse the route permutation.
 The router and expert weights are initialized with standard deviation
 `1 / sqrt(input_width)` to keep logits and activations at a similar scale
 across widths. This avoids saturating the router at initialization.
 
 **PG199 with dense gradients**
 
-| # | FFN | Original ms | Current ms | Speedup | Peak MiB, original → current |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| 0 | `ffn_1024` | 14.883 | 5.372 | 2.770× | 1,480.1 → 1,283.0 |
-| 1 | `ffn_2048` | 19.165 | 5.769 | 3.322× | 2,472.6 → 2,246.0 |
-| 2 | `ffn_768` | 5.724 | 1.933 | 2.961× | 555.7 → 465.1 |
-| 3 | `ffn_4096_stress` | 24.967 | 6.647 | 3.756× | 4,308.6 → 4,202.1 |
-| 4 | `ffn_1024_h256` | 25.061 | 7.467 | 3.356× | 2,536.1 → 2,307.0 |
-| 5 | `ffn_1024_h512` | 45.362 | 11.807 | 3.842× | 4,648.1 → 4,390.6 |
-| 6 | `ffn_2048_h256` | 33.898 | 8.951 | 3.787× | 4,536.6 → 4,294.0 |
-| 7 | `ffn_2048_h512` | 66.294 | 15.436 | 4.295× | 8,664.6 → 8,407.8 |
-| 8 | `ffn_4096_h256_stress` | 47.404 | 11.997 | 3.952× | 8,408.6 → 8,298.1 |
-| 9 | `ffn_4096_h512_stress` | 91.252 | 22.384 | 4.077× | 16,608.6 → 16,490.1 |
+The timing columns use the default router for each implementation.
+The last column shows the speedup from a separate run with the PyTorch
+router on both sides. All memory values are in MiB, original → current.
+
+| # | FFN | Original ms | Current ms | Speedup | Peak MiB | Retained MiB | Same router speedup |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | `ffn_1024` | 14.895 | 3.967 | 3.754× | 1,480.1 → 1,212.1 | 134.1 → 66.5 | 2.893× |
+| 1 | `ffn_2048` | 19.157 | 4.954 | 3.867× | 2,472.6 → 2,232.1 | 84.6 → 50.8 | 3.461× |
+| 2 | `ffn_768` | 5.727 | 1.513 | 3.784× | 555.7 → 457.6 | 54.9 → 29.1 | 3.085× |
+| 3 | `ffn_4096_stress` | 24.962 | 6.260 | 3.987× | 4,308.6 → 4,202.1 | 32.6 → 24.2 | 3.846× |
+| 4 | `ffn_1024_h256` | 25.057 | 6.086 | 4.117× | 2,536.1 → 2,245.0 | 198.1 → 98.5 | 3.451× |
+| 5 | `ffn_1024_h512` | 45.365 | 10.223 | 4.437× | 4,648.1 → 4,357.0 | 326.1 → 162.5 | 3.967× |
+| 6 | `ffn_2048_h256` | 33.903 | 8.005 | 4.235× | 4,536.6 → 4,280.1 | 116.6 → 66.8 | 3.949× |
+| 7 | `ffn_2048_h512` | 66.278 | 14.264 | 4.647× | 8,664.6 → 8,391.0 | 180.6 → 98.8 | 4.463× |
+| 8 | `ffn_4096_h256_stress` | 47.602 | 11.600 | 4.104× | 8,408.6 → 8,298.1 | 40.6 → 28.2 | 4.033× |
+| 9 | `ffn_4096_h512_stress` | 91.237 | 21.679 | 4.208× | 16,608.6 → 16,490.1 | 56.6 → 36.2 | 4.168× |
+
+**Optional recomputation on PG199**
+
+With `recompute=True`, these ten shapes retained 4–128 MiB less per
+layer after forward. A separate paired run measured a 12.7% increase
+in geometric mean step time over the default. For `ffn_1024_h512`,
+retained memory fell from 162.5 to 34.5 MiB and step time rose from
+10.22 to 11.63 ms. Four such residual MoE layers with layer normalization
+held 512 MiB less after forward. Peak allocation for a single training
+step stayed the same in all ten cases because the largest allocations
+occurred later in backward.
 
 ### Projection results
 
@@ -173,37 +249,37 @@ unless the name specifies `h256` or `h512`. `switch_v` and `switch_o` are
 SwitchHead value and output projections with a head width of 64. The row
 number is the script's `--shape-index`.
 
-**PG199 with dense gradients.** The largest speedup was 4.66× on
+**PG199 with dense gradients.** The largest speedup was 4.70× on
 `ff_down_2048_h512_weighted`. The largest memory saving was 2.08 GiB
 on `switch_o_2048_h32_weighted`, where peak allocation fell from
 3,355 to 1,228 MiB.
 
 | # | Projection | Original ms | Current ms | Speedup | Peak MiB, original → current |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 0 | `ff_up_1024` | 6.016 | 1.757 | 3.424× | 900.0 → 642.5 |
-| 1 | `ff_down_1024_weighted` | 7.173 | 1.875 | 3.826× | 940.9 → 643.0 |
-| 2 | `ff_up_1024_h256` | 10.892 | 2.701 | 4.033× | 1,476.0 → 1,218.5 |
-| 3 | `ff_down_1024_h256_weighted` | 12.324 | 2.890 | 4.264× | 1,548.9 → 1,219.0 |
-| 4 | `ff_up_1024_h512` | 20.624 | 4.663 | 4.423× | 2,628.0 → 2,370.5 |
-| 5 | `ff_down_1024_h512_weighted` | 22.554 | 5.019 | 4.494× | 2,764.9 → 2,371.0 |
-| 6 | `ff_up_2048` | 8.580 | 2.327 | 3.688× | 1,378.0 → 1,121.3 |
-| 7 | `ff_down_2048_weighted` | 9.526 | 2.366 | 4.027× | 1,402.5 → 1,121.5 |
-| 8 | `ff_up_2048_h256` | 16.026 | 3.859 | 4.153× | 2,434.0 → 2,177.3 |
-| 9 | `ff_down_2048_h256_weighted` | 17.001 | 3.907 | 4.351× | 2,474.5 → 2,177.5 |
-| 10 | `ff_up_2048_h512` | 31.694 | 6.997 | 4.530× | 4,546.0 → 4,289.3 |
-| 11 | `ff_down_2048_h512_weighted` | 33.261 | 7.138 | 4.660× | 4,618.5 → 4,289.5 |
-| 12 | `switch_v_1024` | 8.896 | 3.767 | 2.362× | 1,488.0 → 458.1 |
-| 13 | `switch_o_1024_weighted` | 12.674 | 4.052 | 3.128× | 1,563.1 → 780.1 |
-| 14 | `switch_v_2048_h32` | 20.401 | 7.521 | 2.713× | 3,280.0 → 1,226.1 |
-| 15 | `switch_o_2048_h32_weighted` | 25.162 | 8.302 | 3.031× | 3,355.1 → 1,228.1 |
-| 16 | `ff_up_768` | 2.384 | 0.679 | 3.509× | 346.0 → 249.3 |
-| 17 | `switch_o_768_weighted` | 4.285 | 1.228 | 3.489× | 543.8 → 413.0 |
-| 18 | `ff_up_4096_stress` | 11.916 | 3.069 | 3.883× | 2,216.5 → 2,088.3 |
-| 19 | `ff_down_4096_weighted_stress` | 12.787 | 3.093 | 4.135× | 2,228.7 → 2,088.4 |
-| 20 | `ff_up_4096_h256_stress` | 23.168 | 5.747 | 4.031× | 4,272.5 → 4,144.3 |
-| 21 | `ff_down_4096_h256_weighted_stress` | 23.830 | 5.742 | 4.150× | 4,288.7 → 4,144.4 |
-| 22 | `ff_up_4096_h512_stress` | 45.546 | 11.024 | 4.131× | 8,384.5 → 8,256.3 |
-| 23 | `ff_down_4096_h512_weighted_stress` | 46.200 | 10.857 | 4.255× | 8,408.7 → 8,256.4 |
+| 0 | `ff_up_1024` | 6.019 | 1.732 | 3.474× | 900.0 → 642.5 |
+| 1 | `ff_down_1024_weighted` | 7.170 | 1.816 | 3.948× | 940.9 → 643.0 |
+| 2 | `ff_up_1024_h256` | 10.904 | 2.703 | 4.035× | 1,476.0 → 1,218.5 |
+| 3 | `ff_down_1024_h256_weighted` | 12.330 | 2.894 | 4.260× | 1,548.9 → 1,219.0 |
+| 4 | `ff_up_1024_h512` | 20.633 | 4.679 | 4.409× | 2,628.0 → 2,370.5 |
+| 5 | `ff_down_1024_h512_weighted` | 22.563 | 5.031 | 4.485× | 2,764.9 → 2,371.0 |
+| 6 | `ff_up_2048` | 8.579 | 2.260 | 3.795× | 1,378.0 → 1,121.3 |
+| 7 | `ff_down_2048_weighted` | 9.522 | 2.277 | 4.182× | 1,402.5 → 1,121.5 |
+| 8 | `ff_up_2048_h256` | 16.034 | 3.762 | 4.263× | 2,434.0 → 2,177.3 |
+| 9 | `ff_down_2048_h256_weighted` | 16.985 | 3.868 | 4.392× | 2,474.5 → 2,177.5 |
+| 10 | `ff_up_2048_h512` | 31.696 | 6.830 | 4.640× | 4,546.0 → 4,289.3 |
+| 11 | `ff_down_2048_h512_weighted` | 33.240 | 7.072 | 4.700× | 4,618.5 → 4,289.5 |
+| 12 | `switch_v_1024` | 8.906 | 3.770 | 2.362× | 1,488.0 → 458.1 |
+| 13 | `switch_o_1024_weighted` | 12.680 | 4.052 | 3.130× | 1,563.1 → 780.1 |
+| 14 | `switch_v_2048_h32` | 20.414 | 7.555 | 2.702× | 3,280.0 → 1,226.1 |
+| 15 | `switch_o_2048_h32_weighted` | 25.165 | 8.301 | 3.032× | 3,355.1 → 1,228.1 |
+| 16 | `ff_up_768` | 2.383 | 0.680 | 3.507× | 346.0 → 249.3 |
+| 17 | `switch_o_768_weighted` | 4.284 | 1.228 | 3.488× | 543.8 → 413.0 |
+| 18 | `ff_up_4096_stress` | 11.928 | 3.008 | 3.965× | 2,216.5 → 2,088.3 |
+| 19 | `ff_down_4096_weighted_stress` | 12.818 | 3.050 | 4.202× | 2,228.7 → 2,088.4 |
+| 20 | `ff_up_4096_h256_stress` | 23.128 | 5.656 | 4.089× | 4,272.5 → 4,144.3 |
+| 21 | `ff_down_4096_h256_weighted_stress` | 23.755 | 5.697 | 4.170× | 4,288.7 → 4,144.4 |
+| 22 | `ff_up_4096_h512_stress` | 45.579 | 10.733 | 4.247× | 8,384.5 → 8,256.3 |
+| 23 | `ff_down_4096_h512_weighted_stress` | 46.135 | 10.744 | 4.294× | 8,408.7 → 8,256.4 |
 
 <details>
 <summary>RTX 3090 projections with dense gradients</summary>
@@ -255,6 +331,11 @@ on `switch_o_2048_h32_weighted`, where peak allocation fell from
   eager step before graph capture. The script collects Python garbage
   after autotuning and before resetting the peak counter. The peak includes
   inputs and gradients and excludes unused allocator reserves.
+- Retained memory is the increase in live PyTorch allocations from just
+  before forward to just after it, with gradients enabled. It includes
+  the output and tensors kept for backward. Inputs and parameters were
+  already live before forward. This is the memory that can accumulate
+  across layers when training without activation checkpointing.
 
 On PG199 we compared BF16 outputs and all input, expert and gate gradients
 against the upstream BF16 baseline for the 34 dense-gradient cases. The

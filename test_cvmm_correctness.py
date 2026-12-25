@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 
 import cvmm as cvmm_module
-from cvmm import cvmm, cvmm_prepare_sel2
+from cvmm import cvmm, cvmm_ffn, cvmm_prepare_sel2, cvmm_topk
 
 
 def _reference(x, sel, keys, weights=None):
@@ -138,6 +138,103 @@ def test_weighted_route_input_reused_selector():
     torch.testing.assert_close(actual.float(), expected.float(), rtol=0, atol=0)
 
 
+def test_normalized_router():
+    torch.manual_seed(306)
+    for experts, k in ((16, 1), (37, 5), (512, 8), (1024, 16)):
+        scores = torch.randn(3, 43, experts, device="cuda", dtype=torch.bfloat16)
+        scores[0, 0] = -1
+        scores[0, 1] = 0
+        scores[0, 1, 0] = -0.0
+        scores[0, 2, 1:] = -torch.inf
+        scores.requires_grad_()
+        weights, ids = cvmm_topk(scores, k)
+        assert weights.dtype == torch.float32 and ids.dtype == torch.int32
+        ref_ids = scores.float().argsort(dim=-1, descending=True, stable=True)[..., :k]
+        torch.testing.assert_close(ids.long(), ref_ids)
+        ref = scores.float().gather(-1, ref_ids).softmax(-1)
+        torch.testing.assert_close(weights, ref, rtol=2e-6, atol=2e-7)
+        grad = torch.randn(3, 43, 2 * k, device="cuda")[..., ::2]
+        dx, = torch.autograd.grad(weights, scores, grad)
+        expected, = torch.autograd.grad(ref, scores, grad)
+        torch.testing.assert_close(dx, expected, rtol=0.01, atol=2e-5)
+
+
+def test_ffn_partial_gradients():
+    # Uneven tiles, repeated routes, unused experts and a strided gate.
+    torch.manual_seed(308)
+    for k in (1, 3):
+        x = torch.randn(3, 43, 67, device="cuda", dtype=torch.bfloat16)
+        up = torch.randn(7, 67, 73, device="cuda") / 67**0.5
+        down = torch.randn(7, 73, 91, device="cuda") / 73**0.5
+        ids = torch.randint(0, 5, (3, 43, k), device="cuda")
+        weights = torch.randn(3, 43, 2 * k, device="cuda")[..., ::2]
+        for wanted in ((0, 1, 2, 3), (1,), (2,), (3,), (0, 2)):
+            params = [t.detach().requires_grad_(i in wanted) for i, t in enumerate((x, up, down, weights))]
+            a, u, d, g = params
+            with torch.autocast("cuda", torch.bfloat16):
+                outputs = [cvmm_ffn(a, ids, g, u, d, recompute=recompute) for recompute in (False, True)]
+                sel = cvmm_prepare_sel2(ids, n_experts=7)
+                h = F.gelu(cvmm(a, sel, u))
+                ref = cvmm(h, cvmm_prepare_sel2(sel, g, route_input=True), d)
+            grad = torch.randn_like(ref)
+            tensors = [params[i] for i in wanted]
+            expected = torch.autograd.grad(ref, tensors, grad)
+            for out in outputs:
+                torch.testing.assert_close(out, ref, rtol=0, atol=0)
+                actual = torch.autograd.grad(out, tensors, grad)
+                for result, target in zip(actual, expected):
+                    assert (result.float() - target.float()).norm() < 0.01 * target.float().norm()
+
+
+def test_grouped_schedule():
+    # Include an empty first expert, empty interior experts, a hot expert
+    # spanning many tiles and the last bin of a power-of-two histogram.
+    torch.manual_seed(312)
+    for experts, rows, dtype in ((37, 8193, torch.int64), (128, 131072, torch.int32)):
+        ids = torch.randint(1, experts - 2, (rows,), device="cuda", dtype=dtype)
+        ids[::2] = experts - 1
+        if not cvmm_module._can_count_routes(ids, experts):
+            continue
+        sorted_ids = ids.int().sort().values
+        for bm in (64, 128):
+            route, plan = cvmm_module._count_routes(ids, experts, None, True, plan_bm=bm)
+            assert torch.equal(route.sort().values, torch.arange(rows, device="cuda", dtype=torch.int32))
+            assert torch.equal(ids[route].int(), sorted_ids)
+            assert torch.equal(plan, cvmm_module._expert_schedule(sorted_ids, experts, bm))
+
+
+def test_ffn_recompute():
+    # Exercise the wide gathered projection and its transposed backward.
+    # The saved tensors must omit the hidden rows when recomputing.
+    if (torch.cuda.get_device_capability()[0] < 8 or not cvmm_module.cvmm_use_expert_schedule
+            or not cvmm_module.cvmm_use_triton_expert_offsets or not cvmm_module.cvmm_use_route_sum
+            or not cvmm_module.cvmm_use_weighted_reduce or cvmm_module.cvmm_use_fast_weighted_store):
+        return
+    torch.manual_seed(313)
+    tokens, width, hidden, experts, k = 1024, 2048, 256, 19, 8
+    x = torch.randn(tokens, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    up = (torch.randn(experts, width, hidden, device="cuda") / width**0.5).requires_grad_()
+    down = (torch.randn(experts, hidden, width, device="cuda") / hidden**0.5).requires_grad_()
+    weights = torch.randn(tokens, k, device="cuda", requires_grad=True)
+    ids = torch.randint(experts, (tokens, k), device="cuda", dtype=torch.int32)
+    grad = torch.randn_like(x)
+
+    def run(recompute):
+        saved = []
+
+        def pack(tensor):
+            saved.append(tensor.shape)
+            return tensor.detach()
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t), torch.autocast("cuda", torch.bfloat16):
+            y = cvmm_ffn(x, ids, weights, up, down, recompute=recompute)
+        assert ((tokens * k, hidden) in saved) == (not recompute)
+        return (y.detach(), *torch.autograd.grad(y, (x, up, down, weights), grad))
+
+    for actual, expected in zip(run(True), run(False)):
+        assert (actual.float() - expected.float()).norm() < 0.001 * expected.float().norm()
+
+
 def test_moe_sublayer_backward():
     # A downstream classifier supplies nonuniform gradients through the
     # residual connection, weighted projection, GELU and router.
@@ -153,16 +250,15 @@ def test_moe_sublayer_backward():
     def run(reference):
         with torch.autocast("cuda", torch.bfloat16):
             z = F.layer_norm(x.float(), (width,)).bfloat16()
-            weights, ids = (z @ gate).float().softmax(-1).topk(k)
-            weights = weights / weights.sum(-1, keepdim=True)
+            logits = z @ gate
             if reference:
+                scores, ids = logits.float().sort(dim=-1, descending=True, stable=True)
+                weights, ids = scores[:, :k].softmax(-1), ids[:, :k]
                 h = F.gelu(_reference(z, ids, up.bfloat16().float()).bfloat16())
                 y = _reference(h, ids, down.bfloat16().float(), weights).bfloat16()
             else:
-                routes = cvmm_prepare_sel2(ids, n_experts=experts)
-                h = F.gelu(cvmm(z, routes, up))
-                combine = cvmm_prepare_sel2(routes, weights, route_input=True)
-                y = cvmm(h, combine, down)
+                weights, ids = cvmm_topk(logits, k)
+                y = cvmm_ffn(z, ids, weights, up, down)
             loss = F.cross_entropy((x + y) @ classifier, target)
         return (y.detach(), *torch.autograd.grad(loss, (x, gate, up, down)))
 
@@ -369,6 +465,10 @@ if __name__ == "__main__":
     test_expert_offsets_kernel()
     test_top32_lowmem_unweighted()
     test_weighted_route_input_reused_selector()
+    test_normalized_router()
+    test_ffn_partial_gradients()
+    test_grouped_schedule()
+    test_ffn_recompute()
     test_moe_sublayer_backward()
     test_expert_schedule()
     test_skewed_routes_and_partial_gradients()

@@ -82,7 +82,12 @@ def _bench(n_iters: int, params, forward: Callable[[], torch.Tensor]) -> BenchRe
     return BenchResult(fw_sum * scale, bw_sum * scale)
 
 
-def _make_cvmm_ffn(s: FFNShape, impl=cvmm_module):
+def torch_router(logits: torch.Tensor, k: int):
+    weights, ids = torch.softmax(logits.float(), dim=-1).topk(k, dim=-1)
+    return weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-20), ids
+
+
+def _make_cvmm_ffn(s: FFNShape, impl=cvmm_module, *, use_torch_router=False, recompute=False):
     x = torch.randn(s.B, s.T, s.D, device="cuda", dtype=torch.bfloat16, requires_grad=True)
 
     def weight(*shape):
@@ -94,13 +99,16 @@ def _make_cvmm_ffn(s: FFNShape, impl=cvmm_module):
     gate = weight(s.D, s.E)
     w_up = weight(s.E, s.D, s.H)
     w_down = weight(s.E, s.H, s.D)
+    router = torch_router if use_torch_router else getattr(impl, "cvmm_topk", torch_router)
 
     def forward() -> torch.Tensor:
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             logits = x @ gate
-            probs = torch.softmax(logits.float(), dim=-1)
-            weights, sel = probs.topk(s.K, dim=-1)
-            weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-20)
+            weights, sel = router(logits, s.K)
+            if hasattr(impl, "cvmm_ffn"):
+                if recompute:
+                    return impl.cvmm_ffn(x, sel, weights, w_up, w_down, recompute=True)
+                return impl.cvmm_ffn(x, sel, weights, w_up, w_down)
             sel_up = impl.cvmm_prepare_sel2(sel, n_experts=s.E)
             hidden = F.gelu(impl.cvmm(x, sel_up, w_up))
             sel_down = impl.cvmm_prepare_sel2(sel_up, weights, route_input=True)
@@ -109,15 +117,16 @@ def _make_cvmm_ffn(s: FFNShape, impl=cvmm_module):
     return [x, gate, w_up, w_down], forward
 
 
-def benchmark_cvmm_ffn(s: FFNShape, n_iters: int) -> BenchResult:
-    return _bench(n_iters, *_make_cvmm_ffn(s))
+def benchmark_cvmm_ffn(s: FFNShape, n_iters: int, *, recompute=False) -> BenchResult:
+    return _bench(n_iters, *_make_cvmm_ffn(s, recompute=recompute))
 
 
-def benchmark_cvmm_graph(s: FFNShape, n_iters: int, *, summed_loss: bool = False, impl=cvmm_module):
+def benchmark_cvmm_graph(s: FFNShape, n_iters: int, *, summed_loss: bool = False, impl=cvmm_module,
+                         use_torch_router=False, recompute=False):
     from benchmark_moe_shapes import measure_graph_step
 
     with torch.cuda.stream(torch.cuda.Stream()):
-        params, forward = _make_cvmm_ffn(s, impl)
+        params, forward = _make_cvmm_ffn(s, impl, use_torch_router=use_torch_router, recompute=recompute)
         grad = None if summed_loss else torch.randn_like(params[0])
 
         def step():
@@ -128,7 +137,7 @@ def benchmark_cvmm_graph(s: FFNShape, n_iters: int, *, summed_loss: bool = False
             else:
                 out.backward(grad)
 
-        return measure_graph_step(step, n_iters)
+        return measure_graph_step(step, n_iters, params)
 
 
 def _init_tutel_once() -> None:
@@ -179,6 +188,7 @@ def main() -> None:
     parser.add_argument("--shape-index", type=int, choices=range(len(ffn_shapes)))
     parser.add_argument("--pg199-workaround", action="store_true")
     parser.add_argument("--graph", action="store_true", help="Time a whole CVMM FFN step with dense random gradients")
+    parser.add_argument("--recompute", action="store_true", help="Recompute the grouped up projection in backward")
     parser.add_argument("--summed-loss", action="store_true", help="Debug only: broadcast a unit gradient during graph replay")
     args = parser.parse_args()
 
@@ -186,25 +196,27 @@ def main() -> None:
         parser.error("n_iters must be positive")
     if args.summed_loss and not args.graph:
         parser.error("--summed-loss is a debug option for --graph")
-    if args.graph and args.backend != "cvmm":
-        parser.error("--graph requires the cvmm backend")
+    if (args.graph or args.recompute) and args.backend != "cvmm":
+        parser.error("--graph and --recompute require the cvmm backend")
     if args.pg199_workaround or args.backend == "cvmm":
         from benchmark_moe_shapes import install_pg199_benchmark_workaround
         install_pg199_benchmark_workaround()
     print("Selected GPU type:", torch.cuda.get_device_name(torch.cuda.current_device()))
     print("Upstream gradient:", "debug (summed loss)" if args.summed_loss else "dense random")
+    if args.recompute:
+        print("Recomputing the grouped up projection in backward")
     shape_indices = range(len(ffn_shapes)) if args.shape_index is None else [args.shape_index]
     for idx in shape_indices:
         s = ffn_shapes[idx]
         torch.manual_seed(180 + idx)
         if args.graph:
-            ms, mib = benchmark_cvmm_graph(s, args.n_iters, summed_loss=args.summed_loss)
+            ms, mib = benchmark_cvmm_graph(s, args.n_iters, summed_loss=args.summed_loss, recompute=args.recompute)
             print(f"Shape: {s.name} | graph: {ms:.6f}ms | peak allocated: {mib:.2f} MiB")
             gc.collect()
             torch.cuda.empty_cache()
             continue
         if args.backend == "cvmm":
-            result = benchmark_cvmm_ffn(s, args.n_iters)
+            result = benchmark_cvmm_ffn(s, args.n_iters, recompute=args.recompute)
         elif args.backend == "tutel":
             result = benchmark_tutel_ffn(s, args.n_iters)
         else:

@@ -1,6 +1,7 @@
 """Compare the original RobertCsordas/cvmm Triton kernels with this checkout in BF16."""
 
 import argparse
+from functools import partial
 import gc
 import importlib.util
 import math
@@ -67,9 +68,20 @@ def _relative_l2(reference, current):
     return result
 
 
-def check_shape(original, shape, seed, *, ffn, summed_loss):
-    make_inputs = _make_cvmm_ffn if ffn else _make_cvmm_projection
+def retained_mib(impl, shape, seed, make_inputs):
+    """Live training allocations added by the FFN, including its output."""
+    torch.manual_seed(seed)
+    params, forward = make_inputs(shape, impl)
+    forward()
+    torch.cuda.synchronize()
+    gc.collect()
+    start = torch.cuda.memory_allocated()
+    y = forward()
+    torch.cuda.synchronize()
+    return (torch.cuda.memory_allocated() - start) / 2**20
 
+
+def check_shape(original, shape, seed, *, ffn, summed_loss, make_inputs):
     def evaluate(impl):
         torch.manual_seed(seed)
         params, forward = make_inputs(shape, impl)
@@ -94,14 +106,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True, help="Local clone of RobertCsordas/cvmm")
     parser.add_argument("--ffn", action="store_true", help="Time both projections, GELU and routing")
+    parser.add_argument("--torch-router", action="store_true", help="Use the same PyTorch router for both FFNs")
+    parser.add_argument("--recompute", action="store_true", help="Recompute the current FFN up projection in backward")
     parser.add_argument("--summed-loss", action="store_true", help="Debug only: broadcast a unit gradient")
-    parser.add_argument("--check", action="store_true", help="Compare outputs and gradients instead of timing")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Compare outputs and gradients instead of timing")
+    mode.add_argument("--retained", action="store_true", help="Measure live FFN memory after forward")
     parser.add_argument("--shape-index", type=int, action="append", help="Zero-based index, repeatable")
     parser.add_argument("--iters", type=int, default=10, help="CUDA graph replays in each timed batch")
     parser.add_argument("--trials", type=int, default=2, help="Paired trials with alternating order")
     args = parser.parse_args()
     shapes = ffn_shapes if args.ffn else experiments
-    bench = benchmark_cvmm_graph if args.ffn else benchmark_graph
+    if (args.torch_router or args.retained or args.recompute) and not args.ffn:
+        parser.error("--torch-router, --retained and --recompute require --ffn")
+    if args.ffn:
+        bench = partial(benchmark_cvmm_graph, use_torch_router=args.torch_router, recompute=args.recompute)
+        make_inputs = partial(_make_cvmm_ffn, use_torch_router=args.torch_router, recompute=args.recompute)
+    else:
+        bench, make_inputs = benchmark_graph, _make_cvmm_projection
     indices = args.shape_index or range(len(shapes))
     if any(i < 0 or i >= len(shapes) for i in indices):
         parser.error(f"shape indices must be between 0 and {len(shapes) - 1}")
@@ -110,14 +132,24 @@ def main():
 
     install_pg199_benchmark_workaround()
     print(torch.cuda.get_device_name(), "BF16", "debug (summed loss)" if args.summed_loss else "dense", UPSTREAM)
+    if args.ffn:
+        print("Router: PyTorch for original,", "PyTorch" if args.torch_router else "cvmm_topk", "for current")
+        if args.recompute:
+            print("Recomputing the current FFN up projection in backward")
     ratios = []
     with tempfile.TemporaryDirectory(prefix="cvmm_upstream_") as tmp:
         original = OriginalCVMM(args.repo, Path(tmp))
         for i in indices:
             shape = shapes[i]
             seed = (180 if args.ffn else 123) + i
+            if args.retained:
+                old = retained_mib(original, shape, seed, make_inputs)
+                new = retained_mib(cvmm, shape, seed, make_inputs)
+                print(f"{i} {shape.name} | retained MiB {old:.3f} -> {new:.3f}", flush=True)
+                continue
             if args.check:
-                errors = check_shape(original, shape, seed, ffn=args.ffn, summed_loss=args.summed_loss)
+                errors = check_shape(original, shape, seed, ffn=args.ffn, summed_loss=args.summed_loss,
+                                     make_inputs=make_inputs)
                 fields = " ".join(f"{key}={value:.6%}" for key, value in errors.items())
                 print(f"{i} {shape.name} | relative L2 | {fields}", flush=True)
                 continue
