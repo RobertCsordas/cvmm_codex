@@ -1,24 +1,12 @@
-
-from git import List
 import torch
-import triton
 import os
-from dataclasses import dataclass
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 
+from benchmark_moe_shapes import install_pg199_benchmark_workaround
 from cvmm import cvmm_prepare_sel2, cvmm
 
-for i in range(torch.cuda.device_count()):
-    if "PG199" in torch.cuda.get_device_name(i):
-        print("WARNING: PG199 has broken cuda event counters. Switching to cuda-graph based performance measurement.")
-        def do_bench(fn, *args, **kwargs):
-            # Do a warmup, so if autotune runs, it doesn't run in a nested cuda graph
-            fn()
-            return triton.testing.do_bench_cudagraph(fn, *args, **kwargs)
-        triton.testing.do_bench = do_bench
-        break
-
+install_pg199_benchmark_workaround()
 
 B, T, N = 512, 1024, 1024
 E=128
@@ -31,10 +19,10 @@ w = torch.randn(N_E, N, E, dtype=torch.float32, device=device, requires_grad=Tru
 sel = torch.randn(B, T, N_E, dtype=torch.bfloat16, device=device).topk(K, dim=-1).indices
 
 print(sel.min().item(), sel.max().item())
-sel2 = cvmm_prepare_sel2(sel)
+sel2 = cvmm_prepare_sel2(sel, n_experts=N_E)
 
 with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
     r = cvmm(test_data, sel2, w)  # warmup
 print(r.shape)
 
-r.sum().backward()
+r.backward(torch.randn_like(r))

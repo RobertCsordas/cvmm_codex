@@ -1,12 +1,290 @@
 # CVMM
 
 Conditional vector-matrix multiplication kernels for MoE-style projections. Used by [MoEUT](https://github.com/RobertCsordas/moeut) and [σ-MoE](https://github.com/RobertCsordas/moe_layer/blob/master/triton_src/moe_layer/cvmm.py).
+This is a vibe-optimized version of the kernel using Codex 6.3. Should be used with caution.
 
-This is a vibe-optimized version of the kernel using Codex 5.5. Should be used with caution.
+On **PG199**, CVMM ran **3.58×** as fast as the
+[original Triton implementation](https://github.com/RobertCsordas/cvmm/blob/c79ed8c2aea65bca8b1539fe11b68d3beb45dd69/cvmm_triton.py)
+across ten BF16 MoE feed-forward layers, including routing, both projections,
+GELU and backward with dense gradients. Across 24 isolated projections the
+speedup was **3.81×**. See the [results](#benchmarks) and
+[benchmark commands](#running-the-benchmarks).
 
-The code is optimized on NVIDIA DRIVE-PG199-PROD (in my home GPU server), which is a 32Gb A100 variant. Should work equally well on standard A100s.
+The kernels are tuned primarily for NVIDIA DRIVE-PG199-PROD (32 GiB, SM80)
+and tested on RTX 3090 (SM86). Both use the scheduled kernels by default.
+Set `CVMM_DISABLE_EXPERT_SCHEDULE=1` before importing `cvmm` to force the
+legacy kernels on devices with compute capability 8.0 or newer.
+
+V100 (Volta, SM70) is the oldest target. It automatically uses the legacy
+kernels. On Volta with PyTorch 2.2 or newer, CVMM's existing guard rejects
+CUDA autocast. Use FP32 with autocast disabled on a Volta-compatible PyTorch
+and Triton installation. This revision has yet to be tested on a physical V100.
+
+## Preparing a selector
+
+For top-k routing, pass the number of experts once and reuse the selector
+for the two projections. With `x` shaped `[batch, tokens, width]`, the
+router supplies `ids` and `weights` shaped `[batch, tokens, top_k]`.
+The expert matrices `w_up` and `w_down` have shapes
+`[experts, width, hidden]` and `[experts, hidden, width]` respectively.
+
+```python
+import torch
+from cvmm import cvmm, cvmm_prepare_sel2
+
+with torch.autocast("cuda", torch.bfloat16):
+    up = cvmm_prepare_sel2(ids, n_experts=w_up.shape[0])
+    hidden = torch.nn.functional.gelu(cvmm(x, up, w_up))
+    down = cvmm_prepare_sel2(up, weights, route_input=True)
+    y = cvmm(hidden, down, w_down)
+```
+
+Expert IDs must be integers in `[0, n_experts)`. With the expert count,
+the scheduled path can group routes with GPU histograms, prefix sums
+and a scatter into unpadded ranges. This produces int32 indices. The
+order within each expert can vary, which can change floating-point rounding.
+The fast selector requires contiguous int32 or int64 CUDA input, at least
+8,192 routes, up to 1,024 experts and Triton's `tl.histogram`. At 131,072
+routes and above, it scatters the expert and route IDs in a single 32-bit
+word and unpacks them in place with contiguous memory accesses. The route
+limit is 2³² divided by the expert count rounded up to a power of two
+with a minimum of 128. For example, 512 experts allow 8,388,608 routes.
+Other cases, including omitting `n_experts` or enabling deterministic
+algorithms, use PyTorch sort.
+Passing raw IDs directly to `cvmm` already supplies the expert count internally.
+
+## How the kernels work
+
+A GPU kernel builds a list of tiles from the sorted expert IDs. Each tile
+handles one expert. The wide projections can switch to a smaller matrix
+multiply for a partially occupied final tile. Forward and backward generally
+share one schedule. On SM80, narrow SwitchHead value projections can use
+larger tiles for forward.
+
+- The input-gradient kernel also computes requested gate gradients.
+  The weight-gradient kernel gathers both operands directly. It runs after
+  the input-gradient scratch buffer is released. Long reductions with few
+  experts can split work across SMs with up to 8 MiB of FP32 partial sums.
+- Weighted outputs and shared input gradients reuse a buffer across
+  groups of output columns. The target is 512 MiB. On very long sequences
+  a single tile of up to 128 columns can exceed that target. The kernel
+  retries with fewer columns if allocation fails.
+- On SM80, some high-fan-in SwitchHead input gradients accumulate directly
+  into an FP32 output, skipping the route buffer. PyTorch deterministic
+  mode disables this optimization. Reductions use FP32 accumulation.
+- On Triton 3.9, eager execution caches up to 256 compiled launchers
+  keyed by device, layout, alignment and specialization. Each invocation
+  uses the current tensors and stream. TorchDynamo traces the JIT calls.
 
 ## Benchmarks
+
+For a transformer, the **full MoE feed-forward layer** is the most relevant
+measurement here. Each step uses `y.backward(grad)` with a distinct random
+BF16 gradient per token and output feature. The gradient is generated once
+on the GPU outside timing. These results cover the MoE layer only and
+exclude attention, normalization, the optimizer and host transfers.
+
+The optional `--summed-loss` flag is for debugging. `y.sum().backward()`
+broadcasts a single gradient across the output and lets the kernels reuse
+work across tokens and features. The training tables exclude that case.
+
+**Original** means the weighted Triton implementation from
+[RobertCsordas/cvmm at `c79ed8c`](https://github.com/RobertCsordas/cvmm/blob/c79ed8c2aea65bca8b1539fe11b68d3beb45dd69/cvmm_triton.py)
+on the `triton2` branch. The benchmark replaces the hardcoded `tl.float16`
+and `torch.float16` types with their BF16 equivalents in a temporary copy.
+The kernel algorithms, FP32 accumulators and autotuning configurations
+are unchanged.
+**Current** means the default kernels in this checkout.
+
+All speedups below are **original time ÷ current time** measured directly
+on the same GPU with the same seeded inputs. The summary gives each shape
+equal weight in the geometric mean. Measurements are from 2026-12-25.
+
+| GPU | BF16 workload | Shapes | Geometric mean speedup | Range |
+| --- | --- | ---: | ---: | ---: |
+| PG199 | Full MoE FFN | 10 | **3.580×** | 2.77–4.29× |
+| PG199 | Projections | 24 | **3.813×** | 2.36–4.66× |
+| PG199 | Projections, widths 1024 and 2048 | 16 | **3.752×** | 2.36–4.66× |
+| RTX 3090 | Projections | 24 | **2.339×** | 1.56–2.98× |
+
+### Running the benchmarks
+
+[benchmark_original.py](benchmark_original.py) reads the pinned commit from
+a local clone of [RobertCsordas/cvmm](https://github.com/RobertCsordas/cvmm)
+using `git show`. Set `--repo` to that clone and `CUDA_VISIBLE_DEVICES`
+to the GPU to measure. The script runs both implementations and prints
+per-shape timings, speedups and peak memory.
+
+```bash
+# Compare all 10 MoE layers, then all 24 projections
+python3 benchmark_original.py --repo ../cvmm --ffn
+python3 benchmark_original.py --repo ../cvmm
+
+# Isolate switch_v_2048_h32
+python3 benchmark_original.py --repo ../cvmm --shape-index 14
+
+# Compare BF16 outputs and gradients
+python3 benchmark_original.py --repo ../cvmm --ffn --check
+python3 benchmark_original.py --repo ../cvmm --check
+```
+
+`--check` reports the L2 norm of each difference divided by the L2
+norm of the corresponding upstream tensor.
+
+The [projection](benchmark_moe_shapes.py) and [FFN](benchmark_ffn_moe.py)
+scripts use separate zero-based shape lists. To time the current version
+alone, run `python3 benchmark_moe_shapes.py --graph 10` or
+`python3 benchmark_ffn_moe.py cvmm 10 --graph`. The local
+`CVMM_DISABLE_EXPERT_SCHEDULE` switch selects a later fallback implementation
+and cannot reproduce the upstream baseline.
+
+### Full FFN results
+
+These PG199 measurements include router logits, softmax, top-8 selection,
+weight normalization, both projections, GELU and backward. Both versions
+reuse the up projection's route permutation for the weighted down projection.
+The router and expert weights are initialized with standard deviation
+`1 / sqrt(input_width)` to keep logits and activations at a similar scale
+across widths. This avoids saturating the router at initialization.
+
+**PG199 with dense gradients**
+
+| # | FFN | Original ms | Current ms | Speedup | Peak MiB, original → current |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 | `ffn_1024` | 14.883 | 5.372 | 2.770× | 1,480.1 → 1,283.0 |
+| 1 | `ffn_2048` | 19.165 | 5.769 | 3.322× | 2,472.6 → 2,246.0 |
+| 2 | `ffn_768` | 5.724 | 1.933 | 2.961× | 555.7 → 465.1 |
+| 3 | `ffn_4096_stress` | 24.967 | 6.647 | 3.756× | 4,308.6 → 4,202.1 |
+| 4 | `ffn_1024_h256` | 25.061 | 7.467 | 3.356× | 2,536.1 → 2,307.0 |
+| 5 | `ffn_1024_h512` | 45.362 | 11.807 | 3.842× | 4,648.1 → 4,390.6 |
+| 6 | `ffn_2048_h256` | 33.898 | 8.951 | 3.787× | 4,536.6 → 4,294.0 |
+| 7 | `ffn_2048_h512` | 66.294 | 15.436 | 4.295× | 8,664.6 → 8,407.8 |
+| 8 | `ffn_4096_h256_stress` | 47.404 | 11.997 | 3.952× | 8,408.6 → 8,298.1 |
+| 9 | `ffn_4096_h512_stress` | 91.252 | 22.384 | 4.077× | 16,608.6 → 16,490.1 |
+
+### Projection results
+
+Times include selector preparation, forward and backward. They exclude
+the router, optimizer, compilation and host transfers. Inputs and
+gradients stay on the GPU throughout timing, including on the RTX 3090.
+
+`ff_up` and `ff_down` use top-8 routing and an expert hidden width of 128
+unless the name specifies `h256` or `h512`. `switch_v` and `switch_o` are
+SwitchHead value and output projections with a head width of 64. The row
+number is the script's `--shape-index`.
+
+**PG199 with dense gradients.** The largest speedup was 4.66× on
+`ff_down_2048_h512_weighted`. The largest memory saving was 2.08 GiB
+on `switch_o_2048_h32_weighted`, where peak allocation fell from
+3,355 to 1,228 MiB.
+
+| # | Projection | Original ms | Current ms | Speedup | Peak MiB, original → current |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 | `ff_up_1024` | 6.016 | 1.757 | 3.424× | 900.0 → 642.5 |
+| 1 | `ff_down_1024_weighted` | 7.173 | 1.875 | 3.826× | 940.9 → 643.0 |
+| 2 | `ff_up_1024_h256` | 10.892 | 2.701 | 4.033× | 1,476.0 → 1,218.5 |
+| 3 | `ff_down_1024_h256_weighted` | 12.324 | 2.890 | 4.264× | 1,548.9 → 1,219.0 |
+| 4 | `ff_up_1024_h512` | 20.624 | 4.663 | 4.423× | 2,628.0 → 2,370.5 |
+| 5 | `ff_down_1024_h512_weighted` | 22.554 | 5.019 | 4.494× | 2,764.9 → 2,371.0 |
+| 6 | `ff_up_2048` | 8.580 | 2.327 | 3.688× | 1,378.0 → 1,121.3 |
+| 7 | `ff_down_2048_weighted` | 9.526 | 2.366 | 4.027× | 1,402.5 → 1,121.5 |
+| 8 | `ff_up_2048_h256` | 16.026 | 3.859 | 4.153× | 2,434.0 → 2,177.3 |
+| 9 | `ff_down_2048_h256_weighted` | 17.001 | 3.907 | 4.351× | 2,474.5 → 2,177.5 |
+| 10 | `ff_up_2048_h512` | 31.694 | 6.997 | 4.530× | 4,546.0 → 4,289.3 |
+| 11 | `ff_down_2048_h512_weighted` | 33.261 | 7.138 | 4.660× | 4,618.5 → 4,289.5 |
+| 12 | `switch_v_1024` | 8.896 | 3.767 | 2.362× | 1,488.0 → 458.1 |
+| 13 | `switch_o_1024_weighted` | 12.674 | 4.052 | 3.128× | 1,563.1 → 780.1 |
+| 14 | `switch_v_2048_h32` | 20.401 | 7.521 | 2.713× | 3,280.0 → 1,226.1 |
+| 15 | `switch_o_2048_h32_weighted` | 25.162 | 8.302 | 3.031× | 3,355.1 → 1,228.1 |
+| 16 | `ff_up_768` | 2.384 | 0.679 | 3.509× | 346.0 → 249.3 |
+| 17 | `switch_o_768_weighted` | 4.285 | 1.228 | 3.489× | 543.8 → 413.0 |
+| 18 | `ff_up_4096_stress` | 11.916 | 3.069 | 3.883× | 2,216.5 → 2,088.3 |
+| 19 | `ff_down_4096_weighted_stress` | 12.787 | 3.093 | 4.135× | 2,228.7 → 2,088.4 |
+| 20 | `ff_up_4096_h256_stress` | 23.168 | 5.747 | 4.031× | 4,272.5 → 4,144.3 |
+| 21 | `ff_down_4096_h256_weighted_stress` | 23.830 | 5.742 | 4.150× | 4,288.7 → 4,144.4 |
+| 22 | `ff_up_4096_h512_stress` | 45.546 | 11.024 | 4.131× | 8,384.5 → 8,256.3 |
+| 23 | `ff_down_4096_h512_weighted_stress` | 46.200 | 10.857 | 4.255× | 8,408.7 → 8,256.4 |
+
+<details>
+<summary>RTX 3090 projections with dense gradients</summary>
+
+| # | Projection | Original ms | Current ms | Speedup | Peak MiB, original → current |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 | `ff_up_1024` | 5.613 | 2.752 | 2.039× | 900.0 → 642.5 |
+| 1 | `ff_down_1024_weighted` | 6.348 | 2.856 | 2.222× | 940.9 → 643.0 |
+| 2 | `ff_up_1024_h256` | 9.981 | 4.589 | 2.175× | 1,476.0 → 1,218.5 |
+| 3 | `ff_down_1024_h256_weighted` | 11.098 | 4.788 | 2.318× | 1,548.9 → 1,219.0 |
+| 4 | `ff_up_1024_h512` | 19.526 | 8.352 | 2.338× | 2,628.0 → 2,370.5 |
+| 5 | `ff_down_1024_h512_weighted` | 20.921 | 8.670 | 2.413× | 2,764.9 → 2,371.0 |
+| 6 | `ff_up_2048` | 8.309 | 3.472 | 2.393× | 1,378.0 → 1,121.3 |
+| 7 | `ff_down_2048_weighted` | 8.979 | 3.538 | 2.538× | 1,402.5 → 1,121.5 |
+| 8 | `ff_up_2048_h256` | 15.988 | 5.846 | 2.735× | 2,434.0 → 2,177.3 |
+| 9 | `ff_down_2048_h256_weighted` | 16.601 | 5.954 | 2.788× | 2,474.5 → 2,177.5 |
+| 10 | `ff_up_2048_h512` | 31.732 | 10.819 | 2.933× | 4,546.0 → 4,289.3 |
+| 11 | `ff_down_2048_h512_weighted` | 32.577 | 10.947 | 2.976× | 4,618.5 → 4,289.5 |
+| 12 | `switch_v_1024` | 9.244 | 5.929 | 1.559× | 1,488.0 → 842.1 |
+| 13 | `switch_o_1024_weighted` | 11.771 | 6.105 | 1.928× | 1,563.1 → 780.1 |
+| 14 | `switch_v_2048_h32` | 20.807 | 12.308 | 1.691× | 3,280.0 → 1,226.1 |
+| 15 | `switch_o_2048_h32_weighted` | 24.727 | 12.560 | 1.969× | 3,355.1 → 1,228.1 |
+| 16 | `ff_up_768` | 2.235 | 1.035 | 2.159× | 346.0 → 249.3 |
+| 17 | `switch_o_768_weighted` | 3.855 | 1.829 | 2.108× | 543.8 → 413.0 |
+| 18 | `ff_up_4096_stress` | 10.771 | 4.476 | 2.406× | 2,216.5 → 2,088.3 |
+| 19 | `ff_down_4096_weighted_stress` | 11.329 | 4.511 | 2.511× | 2,228.7 → 2,088.4 |
+| 20 | `ff_up_4096_h256_stress` | 21.173 | 8.250 | 2.566× | 4,272.5 → 4,144.3 |
+| 21 | `ff_down_4096_h256_weighted_stress` | 21.810 | 8.305 | 2.626× | 4,288.7 → 4,144.4 |
+| 22 | `ff_up_4096_h512_stress` | 42.718 | 15.728 | 2.716× | 8,384.5 → 8,256.3 |
+| 23 | `ff_down_4096_h512_weighted_stress` | 43.456 | 15.923 | 2.729× | 8,408.7 → 8,256.4 |
+
+</details>
+
+### Measurement details
+
+- The comparison used PyTorch 2.16.0+cu132 and Triton 3.9.0 with BF16
+  activations and FP32 expert and gate weights. The upstream adapter uses
+  `cvmm_prepare_sel2` for shared inputs and `cvmm_prepare_sel` for one
+  input per route.
+- The PG199 workaround replaces CUDA event timing in Triton autotuning
+  with synchronized wall-clock timing of CUDA graph replays. The comparison
+  script enables it automatically on PG199. On both GPUs the reported step
+  times use synchronized wall clocks.
+- Each shape ran twice in alternating order with identical seeds. Each
+  trial used the median per-replay time over five batches of ten graph
+  replays. The tables report medians across trials. Speedups use unrounded
+  times.
+- Peak memory measures live PyTorch tensor allocations during a warmed
+  eager step before graph capture. The script collects Python garbage
+  after autotuning and before resetting the peak counter. The peak includes
+  inputs and gradients and excludes unused allocator reserves.
+
+On PG199 we compared BF16 outputs and all input, expert and gate gradients
+against the upstream BF16 baseline for the 34 dense-gradient cases. The
+largest relative L2 differences per tensor were 0.266% for projections
+and 0.413% for full FFNs. The [correctness suite](test_cvmm_correctness.py)
+also checks a residual MoE sublayer with layer normalization and a downstream
+cross-entropy loss against a PyTorch reference. It passed on PG199 and RTX 3090.
+
+### Large route counts on the current kernels
+
+[benchmark_detailed.py](benchmark_detailed.py) measures unweighted projections
+with dense BF16 gradients on PG199. These are mean eager times over 100 steps,
+with a synchronization after each phase. The route count is batch size
+times sequence length times top-k.
+
+| Batch × tokens | Input → output width | Experts | Top-k | Routes | Selector ms | Forward ms | Backward ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 × 1,024 | 1,024 → 128 | 512 | 16 | 8,388,608 | 1.006 | 20.684 | 64.980 |
+| 8 × 16,384 | 1,024 → 128 | 512 | 16 | 2,097,152 | 0.444 | 5.310 | 16.877 |
+| 8,192 × 1,024 | 64 → 64 | 32 | 4 | 33,554,432 | 2.446 | 9.964 | 19.861 |
+
+## Historical benchmarks from June 2026
+
+These archived timings used a summed loss for debugging. The historical
+“vs original” ratios used local commit `27554dc` and excluded selection.
+Use the [dense-gradient results](#benchmarks) above for transformer training.
+The commands in the archive refer to the scripts as they ran in June.
+
+<details>
+<summary>June 2026 results, including framework comparisons and RTX 3090 probes</summary>
 
 Measured on an `NVIDIA DRIVE-PG199-PROD` on 2026-06-28 with the PG199
 CUDA-event workaround enabled in `benchmark_moe_shapes.py`.
@@ -184,3 +462,5 @@ stack rows are from `benchmark_ffn_moe.py cvmm 5`.
 The weighted down/O projections are now close to the dense-equivalent bound on
 the main 1024-2048 shapes. The remaining large gap is mostly in the unweighted
 up/V projections, especially the 2048 and 4096 stress cases.
+
+</details>

@@ -1,4 +1,5 @@
 from typing import Union, Optional
+import math
 import os
 import torch
 from dataclasses import dataclass
@@ -22,6 +23,8 @@ class CVMMSel:
 
 
 def cvmm_prepare_sel(sel: torch.Tensor, n_experts: int) -> CVMMSel:
+    if _can_count_routes(sel, n_experts):
+        return _count_routes(sel, n_experts, None, route_input=True)
     fsel = sel.flatten().to(torch.int32)
     ssel, sel_index = fsel.sort()
     return CVMMSel(fsel.view_as(sel), ssel.view_as(sel), sel_index, None)
@@ -58,6 +61,8 @@ cvmm_weighted_route_bwd_x_call = None
 cvmm_weighted_store_call = None
 cvmm_weighted_reduce_call = None
 cvmm_reduction_tuned_shapes = set()
+cvmm_use_expert_schedule = os.environ.get("CVMM_DISABLE_EXPERT_SCHEDULE", "0").lower() not in ("1", "true", "yes", "on")
+_ROUTE_BUFFER_BYTES = 512 << 20
 cvmm_use_lowmem_grouped_backward = os.environ.get("CVMM_DISABLE_LOWMEM_GROUPED_BACKWARD", "0").lower() not in ("1", "true", "yes", "on")
 cvmm_use_triton_expert_offsets = os.environ.get("CVMM_DISABLE_TRITON_EXPERT_OFFSETS", "0").lower() not in ("1", "true", "yes", "on")
 cvmm_fast_single_expert_indexed_forward = os.environ.get("CVMM_FAST_SINGLE_EXPERT_INDEXED_FORWARD", "auto").lower()
@@ -999,9 +1004,7 @@ def create_kernels():
             triton.cdiv(M, META['BLOCK_SIZE_M']) * triton.cdiv(N, META['BLOCK_SIZE_N']),
         )
 
-        out_index_is_none = False
-        if out_index.numel() == 1 and out_index == -1:
-            out_index_is_none = True
+        out_index_is_none = out_index.ndim == 0
 
         fast_single_expert = (out_index_is_none and N <= 1024) or (
             not out_index_is_none and N <= 1024 and _cvmm_use_fast_single_expert_indexed_forward(x.device)
@@ -1045,9 +1048,7 @@ def create_kernels():
             triton.cdiv(M, META['BLOCK_SIZE_M']) * triton.cdiv(N, META['BLOCK_SIZE_N']),
         )
 
-        out_index_is_none = False
-        if out_index.numel() == 1 and out_index == -1:
-            out_index_is_none = True
+        out_index_is_none = out_index.ndim == 0
 
         fast_single_expert = (out_index_is_none and N <= 1024) or (
             not out_index_is_none and N <= 1024 and _cvmm_use_fast_single_expert_indexed_forward(x.device)
@@ -1086,7 +1087,7 @@ def create_kernels():
         O, K, N = keys.shape
         assert out.shape == (M, N)
 
-        out_index = sel_index.new_tensor(-1)
+        out_index = sel_index.new_empty(())
         grid = lambda META: (
             triton.cdiv(M, META['BLOCK_SIZE_M']) * triton.cdiv(N, META['BLOCK_SIZE_N']),
         )
@@ -1795,9 +1796,7 @@ def cvmm_triton_backward(
     grid = lambda META: (
         triton.cdiv(M, META['BLOCK_SIZE_M']) * triton.cdiv(N, META['BLOCK_SIZE_N']), triton.cdiv(K, META['BLOCK_SIZE_K'] * META['K_BLOCKS'])
     )
-    out_index_is_none = False
-    if out_index.numel() == 1 and out_index == -1:
-        out_index_is_none = True
+    out_index_is_none = out_index.ndim == 0
 
     cvmm_backward_kernel3[grid](
         x, grads, out, sel_index, sel, out_index, reduction_weight,
@@ -1816,6 +1815,591 @@ def cvmm_triton_backward(
     return out if key_dtype == torch.float32 else out.to(key_dtype)
 
 
+_device_capabilities = {}
+
+
+def _capability(device):
+    # Tensor.device is always indexed. The device capability stays fixed
+    # across projections, including when switching between CUDA devices.
+    if device not in _device_capabilities:
+        _device_capabilities[device] = torch.cuda.get_device_capability(device)
+    return _device_capabilities[device]
+
+
+# On Triton 3.9 we can use CompiledKernel[grid] to avoid repeating JIT
+# argument specialization. Other versions and Dynamo use normal JIT calls.
+_cache_launches = (version.parse(triton.__version__).release[:2] == (3, 9)
+                   and hasattr(getattr(torch, "compiler", None), "is_compiling"))
+_launchers = {}
+
+
+def _launch(kernel, grid, tensors, *args, num_warps=4, num_stages=3):
+    # All scalar arguments (including strides and constexprs) are part of
+    # the key. Tensor pointers can change on every invocation. Keep only
+    # their type and alignment, never references to inputs or CUDA streams.
+    cacheable = _cache_launches and not torch.compiler.is_compiling()
+    if cacheable:
+        pointers = tuple(None if t is None else (t.dtype, t.data_ptr() % 16) for t in tensors)
+        key = (kernel, tensors[0].device, grid, num_warps, num_stages, args, pointers)
+        launch = _launchers.get(key)
+        if launch is not None:
+            launch(*tensors, *args)
+            return
+    compiled = kernel[grid](*tensors, *args, num_warps=num_warps, num_stages=num_stages)
+    if cacheable and compiled is not None:
+        if len(_launchers) >= 256:
+            _launchers.clear()
+        _launchers[key] = compiled[grid + (1,) * (3 - len(grid))]
+
+
+# The scheduled path uses one small tensor throughout forward and backward.
+# Its first E entries are cumulative route counts for dW. Each subsequent
+# triple describes an independent GEMM tile (expert, first row, expert end).
+@triton.jit
+def _expert_schedule_kernel(sel, plan, routes, stride_sel, STEPS: tl.constexpr, BM: tl.constexpr):
+    # One warp per expert. Even and odd lanes find its right and left boundaries.
+    expert = tl.program_id(0)
+    lane = tl.arange(0, 32)
+    target = expert - (lane & 1)
+    lo = tl.zeros((32,), tl.int32)
+    hi = tl.full((32,), routes, tl.int32)
+    for _ in range(STEPS):
+        mid = lo + (hi - lo) // 2
+        val = tl.load(sel + mid * stride_sel, mask=mid < routes, other=0x7fffffff)
+        right = val <= target
+        lo = tl.where(right, mid + 1, lo)
+        hi = tl.where(right, hi, mid)
+    start = tl.min(lo, 0)
+    end = tl.max(lo, 0)
+    tl.store(plan + expert, end)
+
+    # Expert e owns slots [e + floor(start / BM), e + floor(end / BM)].
+    # This is enough for ceil((end - start) / BM) tiles, with at most one
+    # empty slot. Adjacent experts write disjoint ranges, including empty experts.
+    count = end // BM - start // BM + 1
+    ptr = plan + tl.num_programs(0) + 3 * (expert + start // BM)
+    for j in range(0, count, 32):
+        tile = j + lane
+        tl.store(ptr + 3 * tile, expert, mask=tile < count)
+        tl.store(ptr + 3 * tile + 1, start + tile * BM, mask=tile < count)
+        tl.store(ptr + 3 * tile + 2, end, mask=tile < count)
+
+
+def _expert_schedule(sel, experts, block_m):
+    routes = sel.numel()
+    num_tiles = routes // block_m + experts
+    plan = torch.empty(experts + 3 * num_tiles, device=sel.device, dtype=torch.int32)
+    flat = sel.flatten()
+    _launch(
+        _expert_schedule_kernel, (experts,), (flat, plan), routes, flat.stride(0), routes.bit_length(), block_m, num_warps=1
+    )
+    return plan
+
+
+@triton.jit
+def _expert_matmul_tile(
+    a, b, out, in_index, out_index, expert, base, end, col, x, gate, dgate,
+    N, K, stride_am, stride_ak, stride_be, stride_bk, stride_bn,
+    stride_om, stride_on, stride_i, stride_o, stride_xm, stride_xn, stride_g,
+    OP: tl.constexpr, FAN_IN: tl.constexpr, WIDE: tl.constexpr,
+    SCALAR: tl.constexpr, EVEN_K: tl.constexpr, SHORT_K: tl.constexpr,
+    ROUTES_PER_X: tl.constexpr, ONE_COL: tl.constexpr,
+    SUM_ROUTES: tl.constexpr, EVEN_N: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    rows = base + tl.arange(0, BM)
+    valid = rows < end
+    idx = tl.load(in_index + rows * stride_i, mask=valid, other=0).to(tl.int32)
+    if out_index is None:
+        dest = idx
+    else:
+        dest = tl.load(out_index + rows * stride_o, mask=valid, other=0).to(tl.int32)
+    src = idx // FAN_IN
+    if WIDE:
+        src = src.to(tl.int64)
+        dest = dest.to(tl.int64)
+
+    n = col * BN + tl.arange(0, BN)
+    k = tl.arange(0, BK)
+    ap = a + src[:, None] * stride_am + k[None, :] * stride_ak
+    bp = b + expert.to(tl.int64) * stride_be + k[:, None] * stride_bk + n[None, :] * stride_bn
+    acc = tl.zeros((BM, BN), tl.float32)
+    steps = SHORT_K // BK if SHORT_K else tl.cdiv(K, BK)
+    for step in range(0, steps):
+        if SCALAR:
+            av = tl.full((BM, BK), tl.load(a), OP)
+            bv = tl.load(bp, mask=(k[:, None] < K - step * BK) & (n[None, :] < N), other=0.)
+        elif EVEN_K and EVEN_N:
+            av = tl.load(ap, mask=valid[:, None], other=0.)
+            bv = tl.load(bp)
+        elif EVEN_K:
+            av = tl.load(ap, mask=valid[:, None], other=0.)
+            bv = tl.load(bp, mask=n[None, :] < N, other=0.)
+        else:
+            active = k < K - step * BK
+            av = tl.load(ap, mask=valid[:, None] & active[None, :], other=0.)
+            bv = tl.load(bp, mask=active[:, None] & (n[None, :] < N), other=0.)
+        acc = tl.dot(av.to(OP), bv.to(OP), acc, allow_tf32=False)
+        ap += BK * stride_ak
+        bp += BK * stride_bk
+
+    mask = valid[:, None] & (n[None, :] < N)
+    if dgate is not None:
+        # Reuse the unweighted input gradient for the router's dot product.
+        x_rows = dest // ROUTES_PER_X
+        xv = tl.load(x + x_rows[:, None] * stride_xm + n[None, :] * stride_xn, mask=mask, other=0.)
+        dg = tl.sum(acc.to(OP).to(tl.float32) * xv.to(tl.float32), 1)
+        if ONE_COL:
+            tl.store(dgate + dest, dg, mask=valid)
+        else:
+            tl.atomic_add(dgate + dest, dg, mask=valid, sem="relaxed")
+
+    if out is not None:
+        if gate is not None:
+            g = tl.load(gate + dest * stride_g, mask=valid, other=0.)
+            result = acc.to(OP) * g[:, None].to(OP)
+        else:
+            result = acc
+        ptr = out + (dest // SUM_ROUTES)[:, None] * stride_om + n[None, :] * stride_on
+        if SUM_ROUTES > 1:
+            # Enabled only with complete column tiles.
+            tl.atomic_add(ptr, result.to(OP).to(tl.float32), mask=valid[:, None], sem="relaxed")
+        elif EVEN_N and (SHORT_K or not SCALAR):
+            tl.store(ptr, result, mask=valid[:, None], eviction_policy="evict_first")
+        else:
+            tl.store(ptr, result, mask=mask)
+
+
+@triton.jit
+def _expert_matmul_kernel(
+    a, b, out, in_index, out_index, tiles, x, gate, dgate,
+    N, K, stride_am, stride_ak, stride_be, stride_bk, stride_bn,
+    stride_om, stride_on, stride_i, stride_o, stride_xm, stride_xn, stride_g,
+    OP: tl.constexpr, FAN_IN: tl.constexpr, WIDE: tl.constexpr,
+    SCALAR: tl.constexpr, EVEN_K: tl.constexpr, SHORT_K: tl.constexpr,
+    ROUTES_PER_X: tl.constexpr, ONE_COL: tl.constexpr, FLAT_GRID: tl.constexpr,
+    SUM_ROUTES: tl.constexpr, EVEN_N: tl.constexpr, HALF: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    # For direct accumulation, keep one strip of the result hot across
+    # experts. Otherwise process all columns of the same expert together.
+    if SUM_ROUTES > 1:
+        tile = tl.program_id(0)
+        col = tl.program_id(1)
+    elif FLAT_GRID:
+        cols = tl.cdiv(N, BN)
+        tile = tl.program_id(0) // cols
+        col = tl.program_id(0) % cols
+    else:
+        tile = tl.program_id(1)
+        col = tl.program_id(0)
+    expert = tl.load(tiles + 3 * tile)
+    base = tl.load(tiles + 3 * tile + 1)
+    end = tl.load(tiles + 3 * tile + 2)
+    if base >= end:
+        return
+
+    # A partially filled last tile is common when the mean load per
+    # expert is a multiple of BM. Avoid issuing half of its matrix products.
+    if HALF and end - base <= BM // 2:
+        _expert_matmul_tile(
+            a, b, out, in_index, out_index, expert, base, end, col, x, gate, dgate,
+            N, K, stride_am, stride_ak, stride_be, stride_bk, stride_bn,
+            stride_om, stride_on, stride_i, stride_o, stride_xm, stride_xn, stride_g,
+            OP, FAN_IN, WIDE, SCALAR, EVEN_K, SHORT_K, ROUTES_PER_X, ONE_COL,
+            SUM_ROUTES, EVEN_N, BM // 2, BN, BK,
+        )
+    else:
+        _expert_matmul_tile(
+            a, b, out, in_index, out_index, expert, base, end, col, x, gate, dgate,
+            N, K, stride_am, stride_ak, stride_be, stride_bk, stride_bn,
+            stride_om, stride_on, stride_i, stride_o, stride_xm, stride_xn, stride_g,
+            OP, FAN_IN, WIDE, SCALAR, EVEN_K, SHORT_K, ROUTES_PER_X, ONE_COL,
+            SUM_ROUTES, EVEN_N, BM, BN, BK,
+        )
+
+
+@triton.jit
+def _expert_dw_kernel(
+    x, dy, dw, x_index, route_index, offsets, gate, M, N,
+    stride_xr, stride_xm, stride_yr, stride_yn, stride_we, stride_wm, stride_wn,
+    stride_i, stride_r, stride_g,
+    OP: tl.constexpr, FAN_IN: tl.constexpr, WIDE: tl.constexpr,
+    SCALAR: tl.constexpr, SPLIT: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BR: tl.constexpr,
+):
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    part = tl.program_id(2)
+    if SPLIT > 1:
+        experts = tl.num_programs(2) // SPLIT
+        expert = part % experts
+    else:
+        expert = part
+    start = tl.load(offsets + expert - 1, mask=expert > 0, other=0)
+    end = tl.load(offsets + expert)
+    if SPLIT > 1:
+        span = tl.cdiv(end - start, SPLIT * BR) * BR
+        start = tl.minimum(end, start + (part // experts) * span)
+        end = tl.minimum(end, start + span)
+    acc = tl.zeros((BM, BN), tl.float32)
+    # A counted loop lets Triton pipeline the indirect loads with the dot.
+    for j in range(0, tl.cdiv(end - start, BR)):
+        rows = start + j * BR + tl.arange(0, BR)
+        active = rows < end
+        ix = tl.load(x_index + rows * stride_i, mask=active, other=0).to(tl.int32)
+        if route_index is None:
+            route = ix
+        else:
+            route = tl.load(route_index + rows * stride_r, mask=active, other=0).to(tl.int32)
+        iy = route // FAN_IN
+        if WIDE:
+            ix = ix.to(tl.int64)
+            iy = iy.to(tl.int64)
+        xv = tl.load(x + ix[None, :] * stride_xr + m[:, None] * stride_xm,
+                     mask=active[None, :] & (m[:, None] < M), other=0.)
+        if SCALAR:
+            grad = tl.full((BR, BN), tl.load(dy), OP)
+        else:
+            grad = tl.load(dy + iy[:, None] * stride_yr + n[None, :] * stride_yn,
+                           mask=active[:, None] & (n[None, :] < N), other=0.)
+        if gate is not None:
+            weight = tl.load(gate + route * stride_g, mask=active, other=0.)
+            grad = grad.to(OP) * weight.to(OP)[:, None]
+        acc = tl.dot(xv.to(OP), grad.to(OP), acc, allow_tf32=False)
+    wp = dw + part.to(tl.int64) * stride_we + m[:, None] * stride_wm + n[None, :] * stride_wn
+    tl.store(wp, acc, mask=(m[:, None] < M) & (n[None, :] < N), eviction_policy="evict_first")
+
+
+def _wide_rows(t):
+    return t is not None and t.shape[0] * t.stride(0) >= 2**31
+
+
+@triton.jit
+def _repeat_columns_kernel(src, dst, rows, n, BM: tl.constexpr, BN: tl.constexpr):
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    col = tl.program_id(1) * BN + tl.arange(0, BN)
+    values = tl.load(src + m, mask=m < rows, other=0.)
+    ptr = dst + m[:, None].to(tl.int64) * n + col[None, :]
+    tl.store(ptr, tl.broadcast_to(values[:, None], (BM, BN)),
+             mask=(m[:, None] < rows) & (col[None, :] < n), eviction_policy="evict_first")
+
+
+def _expert_dw(x, dy, keys, index, out_index, plan, weights, op):
+    experts, m, n = keys.shape
+    # Give Dynamo an explicit 2D view, including for dynamic token counts.
+    x = x.reshape(-1, m)
+    dy = dy.flatten(end_dim=-2)
+    gate = None if weights is None else weights.flatten()
+    # When features share a gradient, every dW column is identical.
+    # Compute just one per expert and restore the usual dense gradient
+    # layout in a bandwidth-bound pass.
+    repeated = dy.stride(1) == 0 and 64 <= n <= 2**20 and experts * m <= 2**21
+    if repeated:
+        n = 1
+    bm = 128 if m >= 128 else 64
+    bn = 128 if n >= 128 else 64
+    # Wider gathers amortize the index loads for narrow SwitchHead values
+    # on sm80. The smaller shared memory on sm86 favors the normal block.
+    br = 64
+    if (n == 64 and m >= 128 and index.numel() >= 512 * experts
+            and _capability(x.device) == (8, 0)):
+        br = 128
+    stages = 3
+    # A short reduction cannot fill a deep pipeline. Use more output
+    # blocks and spend fewer registers on each one.
+    if index.numel() <= 48 * experts and m >= 128 and n >= 128:
+        if m >= n:
+            bn = 64
+        else:
+            bm = 64
+        stages = 2
+    if dy.stride(1) == 0 and gate is not None:
+        if m <= 64:
+            bn = 64
+        else:
+            br = 32
+    if x.element_size() + dy.element_size() > 4:
+        br = 32
+    if op == tl.float32:
+        bm, bn, br = 64, 64, 32
+    if repeated:
+        bn = 16
+    # A few small experts can leave most SMs idle on long sequences. Split
+    # only long reductions, bounding the temporary FP32 partials at 8 MiB.
+    grid_m, grid_n = triton.cdiv(m, bm), triton.cdiv(n, bn)
+    blocks = grid_m * grid_n * experts
+    max_parts = (8 << 20) // (4 * keys.numel())
+    split = max(1, min(8, 256 // blocks, index.numel() // (512 * experts), max_parts))
+    if split > 1:
+        dw = torch.empty((split, experts, m, n), device=keys.device, dtype=torch.float32)
+    else:
+        dw = torch.empty((experts, m, n), device=keys.device, dtype=keys.dtype)
+    grid = (grid_m, grid_n, experts * split)
+    _launch(
+        _expert_dw_kernel, grid, (x, dy, dw, index, out_index, plan, gate), m, n,
+        *x.stride(), *dy.stride(), *dw.stride()[-3:],
+        index.stride(0), 0 if out_index is None else out_index.stride(0),
+        0 if gate is None else gate.stride(0),
+        op, 1 if weights is None else weights.shape[-1], _wide_rows(x) or _wide_rows(dy),
+        dy.stride() == (0, 0), split, bm, bn, br, num_warps=4, num_stages=stages,
+    )
+    if split > 1:
+        dw = dw.sum(0).to(keys.dtype)
+    if repeated:
+        full = torch.empty(keys.shape, device=keys.device, dtype=keys.dtype)
+        width = keys.shape[2]
+        rows = experts * m
+        bm, bn = (4, 1024) if width >= 1024 else (32, 64)
+        _launch(
+            _repeat_columns_kernel, (triton.cdiv(rows, bm), triton.cdiv(width, bn)),
+            (dw, full), rows, width, bm, bn,
+        )
+        return full
+    return dw
+
+
+def _expert_matmul(a, b, out, index, out_index, plan, bm, op, *,
+                   x=None, gate=None, dgate=None, fan_in=1, split=False, sum_routes=1):
+    experts, k, n = b.shape
+    tiles = plan[experts:]
+    if bm == 256:
+        bn, bk = 64, 32
+    elif n <= 64 or (n <= 512 and k >= 2048 and bm == 128):
+        bn, bk = 64, 64
+    elif bm <= 64 and k >= 1024:
+        bn, bk = 128, 64
+    else:
+        bn, bk = 128, 32
+    if a.element_size() == 4:
+        bk = 32
+    if op == tl.float32:
+        bn = 64
+    stages = 3 if bk == 64 or a.element_size() == 4 else 4
+    # SwitchHead's wide projection has a short, fixed reduction. Use the
+    # whole K dimension on sm80, two steps on GPUs with less shared memory.
+    short_k = k == 64 and n % 128 == 0 and op != tl.float32 and a.element_size() == 2
+    if sum_routes > 1:
+        bn, bk, stages = 64, 64, 2
+    elif short_k:
+        bn = 128
+        bk, stages = (64, 2) if _capability(a.device) == (8, 0) else (32, 3)
+    cols, tiles_m = triton.cdiv(n, bn), tiles.numel() // 3
+    flat_grid = tiles_m > 65535
+    if sum_routes > 1:
+        grid = (tiles_m, cols)
+    else:
+        grid = (cols * tiles_m,) if flat_grid else (cols, tiles_m)
+    static_k = k if short_k or (k == 128 and n >= 768 and bm == 128) else 0
+    half_tile = bm == 128 and 128 <= k <= 512 and n >= 1024
+    _launch(
+        _expert_matmul_kernel, grid, (a, b, out, index, out_index, tiles, x, gate, dgate), n, k,
+        *a.stride(), *b.stride(), *((0, 0) if out is None else out.stride()),
+        index.stride(0), 0 if out_index is None else out_index.stride(0),
+        *((0, 0) if x is None else x.stride()), 0 if gate is None else gate.stride(0),
+        op, fan_in, _wide_rows(a) or _wide_rows(out) or _wide_rows(x),
+        a.stride() == (0, 0), k % bk == 0, static_k,
+        1 if x is None else index.numel() // x.shape[0], n <= bn and not split,
+        flat_grid, sum_routes, n % bn == 0, half_tile, bm, bn, bk,
+        num_warps=4, num_stages=stages,
+    )
+
+
+@triton.jit
+def _combine_kernel(
+    src, weights, out, tokens, n, stride_r, stride_wt, stride_wr, stride_out,
+    FAN_IN: tl.constexpr, BT: tl.constexpr, BN: tl.constexpr,
+):
+    t = tl.program_id(0) * BT + tl.arange(0, BT)
+    cols = tl.program_id(1) * BN + tl.arange(0, BN)
+    mask = (t[:, None] < tokens) & (cols[None, :] < n)
+    acc = tl.zeros((BT, BN), tl.float32)
+    for i in range(FAN_IN):
+        values = tl.load(src + (t[:, None] * FAN_IN + i) * stride_r + cols[None, :],
+                         mask=mask, other=0.).to(tl.float32)
+        if weights is not None:
+            g = tl.load(weights + t * stride_wt + i * stride_wr, mask=t < tokens, other=0.)
+            values *= g.to(tl.float32)[:, None]
+        acc += values
+    tl.store(out + t[:, None].to(tl.int64) * stride_out + cols[None, :], acc, mask=mask)
+
+
+def _project_reduce(a, b, index, out_index, plan, bm, op, shape, dtype, weights=None, *,
+                    x=None, dgate=None, grad_fan_in=1):
+    # Split the output features, never the reduction. Each route is computed
+    # once and the final sum keeps a single FP32 accumulator per element.
+    a = a.flatten(end_dim=-2)
+    routes = index.numel()
+    n = b.shape[2]
+    tokens = math.prod(shape[:-1])
+    fan_in = routes // tokens
+    # High-fan-in SwitchHead dX on sm80. Each group of programs updates
+    # the same 64 columns across tokens, saving a full write/read of all
+    # route activations. Keep the regular reduction for deterministic runs.
+    if (
+        fan_in >= 32 and weights is None and out_index is None and bm == 128
+        and b.shape[1] == 64 and n % 128 == 0 and n // 64 <= 65535
+        and tokens * n * 4 <= _ROUTE_BUFFER_BYTES and tokens <= 16384
+        and dtype == torch.bfloat16 and op == tl.bfloat16 and a.stride(1) != 0
+        and _capability(a.device) == (8, 0)
+        and not torch.are_deterministic_algorithms_enabled()
+    ):
+        acc = torch.zeros((tokens, n), device=a.device, dtype=torch.float32)
+        _expert_matmul(a, b, acc, index, None, plan, bm, op, sum_routes=fan_in)
+        return acc.to(dtype).view(shape)
+    out = torch.empty(shape, device=a.device, dtype=dtype)
+    flat = out.view(-1, n)
+    if fan_in == 1 and weights is None:
+        _expert_matmul(a, b, flat, index, out_index, plan, bm, op)
+        return out
+    if weights is not None:
+        weights = weights.reshape(tokens, fan_in)
+    # Target 512 MiB, allowing at least one tile on very long sequences.
+    # Exactly 2**31 elements still fit (the last index is 2**31 - 1).
+    max_elements = _ROUTE_BUFFER_BYTES // out.element_size()
+    if cvmm_use_lowmem_grouped_backward and fan_in >= cvmm_lowmem_min_top_k and cvmm_lowmem_chunk_size > 0:
+        max_elements = min(max_elements, tokens * n * cvmm_lowmem_chunk_size)
+    chunk = min(n, max(128, max_elements // routes // 128 * 128), 2**31 // routes)
+    while True:
+        try:
+            scratch = torch.empty((routes, chunk), device=a.device, dtype=dtype)
+            break
+        except torch.OutOfMemoryError:
+            if chunk == 1:
+                raise
+            chunk //= 2
+    for start in range(0, n, chunk):
+        stop = min(start + chunk, n)
+        width = stop - start
+        buf = scratch if width == chunk else scratch[:, :width]
+        _expert_matmul(
+            a, b if chunk == n else b[:, :, start:stop], buf, index, out_index, plan, bm, op,
+            x=None if x is None else x[:, start:stop], dgate=dgate, fan_in=grad_fan_in, split=chunk < n,
+        )
+        grid = (triton.cdiv(tokens, 8), triton.cdiv(width, 256))
+        _launch(
+            _combine_kernel, grid, (buf, weights, flat if chunk == n else flat[:, start:stop]),
+            tokens, width, chunk,
+            *((0, 0) if weights is None else weights.stride()), n,
+            fan_in, 8, 256, num_warps=8,
+        )
+    return out
+
+
+@triton.jit
+def _expert_matvec_kernel(dy, w, table, m, n, se, sm, sn, sy, OP: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
+    # The upstream vector is shared by all tokens. Multiply it by each
+    # expert once and leave the results in a small [experts, features] table.
+    e = tl.program_id(1)
+    row = tl.program_id(0) * BM + tl.arange(0, BM)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for start in range(0, n, BN):
+        k = start + tl.arange(0, BN)
+        wp = w + e.to(tl.int64) * se + row[:, None] * sm + k[None, :] * sn
+        v = tl.load(wp, mask=(row[:, None] < m) & (k[None, :] < n), other=0.)
+        grad = tl.load(dy + k * sy, mask=k < n, other=0.)
+        acc += v.to(OP).to(tl.float32) * grad[None, :].to(OP).to(tl.float32)
+    tl.store(table + e * m + row, tl.sum(acc, 1), mask=row < m)
+
+
+@triton.jit
+def _gather_matvec_kernel(table, raw, x, gate, dx, dg, tokens, m, stride_xm, stride_xn, stride_g,
+                          OP: tl.constexpr, FAN: tl.constexpr, ONE_COL: tl.constexpr,
+                          BT: tl.constexpr, BM: tl.constexpr):
+    t = tl.program_id(0) * BT + tl.arange(0, BT)
+    col = tl.program_id(1) * BM + tl.arange(0, BM)
+    mask = (t[:, None] < tokens) & (col[None, :] < m)
+    if dg is not None:
+        xp = x + t[:, None].to(tl.int64) * stride_xm + col[None, :] * stride_xn
+        xv = tl.load(xp, mask=mask, other=0.).to(tl.float32)
+    acc = tl.zeros((BT, BM), tl.float32)
+    for i in range(FAN):
+        route = t * FAN + i
+        expert = tl.load(raw + route, mask=t < tokens, other=0)
+        v = tl.load(table + expert[:, None] * m + col[None, :], mask=mask, other=0.).to(tl.float32)
+        if dg is not None:
+            grad = tl.sum(v * xv, 1)
+            if ONE_COL:
+                tl.store(dg + route, grad, mask=t < tokens)
+            else:
+                tl.atomic_add(dg + route, grad, mask=t < tokens, sem="relaxed")
+        if dx is not None:
+            if gate is not None:
+                weight = tl.load(gate + route * stride_g, mask=t < tokens, other=0.)
+                v *= weight.to(OP).to(tl.float32)[:, None]
+            acc += v
+    if dx is not None:
+        if gate is not None:
+            acc = acc.to(OP).to(tl.float32)
+        tl.store(dx + t[:, None].to(tl.int64) * m + col[None, :], acc, mask=mask)
+
+
+def _broadcast_dx(dy, keys, xf, raw, weights, dg, need_x, op, op_type):
+    experts, m, n = keys.shape
+    table = torch.empty((experts, m), device=xf.device, dtype=xf.dtype if weights is None else op_type)
+    bm, bn = (2, 1024) if n >= 1024 else (16, min(256, triton.next_power_of_2(n)))
+    _launch(
+        _expert_matvec_kernel, (triton.cdiv(m, bm), experts), (dy, keys, table), m, n, *keys.stride(), dy.stride(-1), op, bm, bn,
+    )
+    dx = torch.empty(xf.shape, device=xf.device, dtype=xf.dtype) if need_x else None
+    gate = None if weights is None else weights.flatten()
+    tokens = xf.shape[0]
+    bm = 128 if m <= 128 else 256
+    _launch(
+        _gather_matvec_kernel, (triton.cdiv(tokens, 8), triton.cdiv(m, bm)),
+        (table, raw.contiguous(), xf, gate, dx, dg), tokens, m,
+        *xf.stride(), 0 if gate is None else gate.stride(0),
+        op, raw.numel() // tokens, m <= bm, 8, bm, num_warps=4,
+    )
+    return dx
+
+
+def _expert_backward(ctx, grad_output, x, keys, sel_index, out_index, weights, plan, raw):
+    need_x, need_w, need_gate = ctx.needs_input_grad[0], ctx.needs_input_grad[4], ctx.needs_input_grad[6]
+    bm = ctx.block_m
+    op = ctx.op
+    dw = dx = dg = None
+    if need_x or need_gate:
+        route = sel_index if out_index is None else out_index
+        xf = x.flatten(end_dim=-2)
+        fan_in = 1 if weights is None else weights.shape[-1]
+        if need_gate:
+            dg = torch.zeros(weights.numel(), device=x.device, dtype=torch.float32)
+        # Reuse a single projected vector per expert for losses that expand
+        # the upstream gradient across tokens. Bound the table at 8 MiB.
+        if (grad_output.ndim >= 2 and grad_output.stride(-2) == 0
+                and all(s == 0 or size == 1 for s, size in zip(grad_output.stride()[:-1], grad_output.shape[:-1]))
+                and raw.numel() == route.numel() and raw.numel() >= 16 * keys.shape[0]
+                and keys.shape[0] * keys.shape[1] <= 2**21):
+            dx = _broadcast_dx(grad_output, keys, xf, raw, weights, dg, need_x, op, ctx.op_type)
+            if need_x:
+                dx = dx.view_as(x)
+        elif need_x and route.numel() != xf.shape[0]:
+            # Several routes feed the same input. Combine the unweighted
+            # products in FP32, rounding gates to the matmul precision.
+            dtype = ctx.op_type if weights is not None else x.dtype
+            dx = _project_reduce(
+                grad_output, keys.transpose(1, 2), route, None, plan, bm, op, x.shape, dtype,
+                None if weights is None else weights.to(dtype),
+                x=xf if need_gate else None, dgate=dg, grad_fan_in=fan_in,
+            ).to(x.dtype)
+        else:
+            # One input per route, so the epilogue can apply the gate directly.
+            dx = torch.empty(xf.shape, device=x.device, dtype=x.dtype) if need_x else None
+            _expert_matmul(
+                grad_output.flatten(end_dim=-2), keys.transpose(1, 2), dx, route, None, plan, bm, op,
+                x=xf if need_gate else None, gate=weights.flatten() if need_x and weights is not None else None,
+                dgate=dg, fan_in=fan_in,
+            )
+            if need_x:
+                dx = dx.view_as(x)
+        if need_gate:
+            dg = dg.view_as(weights).to(weights.dtype)
+    # Release the route buffer before allocating the full weight gradient.
+    if need_w:
+        dw = _expert_dw(x, grad_output, keys, sel_index, out_index, plan, weights, op)
+    return dx, None, None, None, dw, None, dg
+
+
 class CVMM(torch.autograd.Function):
     warned = False
 
@@ -1830,16 +2414,55 @@ class CVMM(torch.autograd.Function):
         out_index: Optional[torch.Tensor] = None,
         reduction_weight: Optional[torch.Tensor] = None
     ):
+        out_type = get_dtype()
+        routes = sel.numel()
+        experts = keys.shape[0]
+        ctx.op_type = out_type
+        ctx.block_m = 0
+        if (
+            cvmm_use_expert_schedule and cvmm_use_triton_expert_offsets
+            and x.is_cuda and _capability(x.device)[0] >= 8
+            and 0 < routes < 2**30 and 0 < experts <= 65535
+            and 0 < x.shape[-1] == keys.shape[1] and keys.shape[2] > 0
+            and (cvmm_use_route_sum or out_index is None)
+            and (reduction_weight is None or (cvmm_use_weighted_reduce and not cvmm_use_fast_weighted_store))
+        ):
+            if sel_index.numel() != routes or (out_index is not None and out_index.numel() != routes):
+                raise ValueError("Expected one index per route")
+            if reduction_weight is not None and reduction_weight.numel() != routes:
+                raise ValueError("Expected one reduction weight per route")
+            rows = x.numel() // x.shape[-1]
+            if not rows or routes % rows or (out_index is None and rows != routes):
+                raise ValueError("Input rows must match the selector's token or route count")
+            ctx.op = (tl.float32, tl.float16, tl.bfloat16)[dtype_to_type_id(out_type)]
+            ctx.block_m = 64 if routes < 64 * experts or out_type == torch.float32 else 128
+            plan = _expert_schedule(sel, experts, ctx.block_m)
+            ctx.save_for_backward(x, keys, sel_index, out_index, reduction_weight, plan, raw_sel)
+            shape = sel.shape if reduction_weight is None else reduction_weight.shape[:-1]
+            bm = ctx.block_m
+            # SwitchHead value projections reuse each 64-column weight
+            # tile across more rows. Keep the 128-row schedule for dX.
+            if (bm == 128 and reduction_weight is None and keys.shape[2] == 64
+                    and keys.shape[1] >= 1024 and routes >= 512 * experts
+                    and x.element_size() == 2 and _capability(x.device) == (8, 0)):
+                bm = 256
+                plan = _expert_schedule(sel, experts, bm)
+            return _project_reduce(
+                x, keys, sel_index, out_index, plan, bm, ctx.op,
+                (*shape, keys.shape[2]), out_type, reduction_weight,
+            )
+
+        create_kernels()
         ctx.save_for_backward(x, keys, raw_sel, sel, sel_index, out_index, reduction_weight)
 
-        out_type = get_dtype()
         if out_index is None:
-            out_index = torch.tensor(-1, device=x.device)
+            # A real index is a vector even for one route. Use rank to
+            # signal its absence without reading a device scalar on the host.
+            out_index = sel_index.new_empty(())
 
         use_fast_weighted_store = (
             reduction_weight is not None and
-            out_index.numel() == 1 and
-            out_index == -1 and
+            out_index.ndim == 0 and
             cvmm_use_fast_weighted_store and
             cvmm_weighted_store_call is not None and
             x.is_cuda and
@@ -1860,13 +2483,14 @@ class CVMM(torch.autograd.Function):
                 else:
                     res = (reduction_weight.unsqueeze(-2).type_as(res) @ res).squeeze(-2)
 
-        ctx.op_type = out_type
         ctx.keys_type = keys.dtype
         ctx.dtype = out_type
         return res
 
     @staticmethod
     def backward(ctx, grad_output):
+        if ctx.block_m:
+            return _expert_backward(ctx, grad_output, *ctx.saved_tensors)
         x, keys, raw_sel, sel, sel_index, out_index, reduction_weight = ctx.saved_tensors
         keys_dt = keys
 
@@ -1877,7 +2501,7 @@ class CVMM(torch.autograd.Function):
         out_index_is_none = False
         if out_index is None:
             out_index_is_none = True
-            out_index = torch.tensor(-1, device=x.device)
+            out_index = sel_index.new_empty(())
 
         top_k = raw_sel.shape[-1] if raw_sel.ndim > 0 else 1
         grad_w = None
@@ -2003,7 +2627,7 @@ class CVMM(torch.autograd.Function):
         need_weighted_x_work = (need_grad_x and grad_x is None) or (need_grad_reduction_weight and grad_w_off is None)
         if need_weighted_x_work:
             bw_index = sel_index if out_index_is_none else out_index
-            bw_index_out = torch.tensor(-1, device=x.device)
+            bw_index_out = sel_index.new_empty(())
             if reduction_weight is not None:
                 # Hack the output indices to emulate repeats.
                 bw_index_out = bw_index
@@ -2070,14 +2694,14 @@ class CVMM(torch.autograd.Function):
 
         return grad_x, None, None, None, grad_w, None, grad_w_off
 
-known_shapes = set()
+
+_torch_22 = version.parse(torch.__version__) >= version.parse("2.2.0")
+
 
 def cvmm(x: torch.Tensor, sel: Union[torch.Tensor, CVMMSel], keys: torch.Tensor):
-     # Torch 2.2 on Volta GPUs is broken.
-    if (version.parse(torch.__version__) >= version.parse("2.2.0") and
-            torch.cuda.get_device_properties(0).major == 7 and
-            torch.cuda.get_device_properties(0).minor < 5 and
-            torch.is_autocast_enabled()):
+    # Torch 2.2 on Volta GPUs is broken.
+    major, minor = _capability(x.device)
+    if _torch_22 and major == 7 and minor < 5 and torch.is_autocast_enabled():
         print("------------------------------- ERROR -------------------------------")
         print("ERROR: PyTorch >= 2.2 with AMP is be broken on Volta GPUs.")
         print("Triton kernels returns zeroes only. Please downgrade to 2.1 series.")
@@ -2086,34 +2710,148 @@ def cvmm(x: torch.Tensor, sel: Union[torch.Tensor, CVMMSel], keys: torch.Tensor)
         print("---------------------------------------------------------------------")
         raise RuntimeError("PyTorch >= 2.2 Triton with AMP is to be broken on Volta GPUs.")
 
-    create_kernels()
-
     if not isinstance(sel, CVMMSel):
         sel = cvmm_prepare_sel(sel, keys.shape[0])
-
-    sh = (x.shape, keys.shape)
-    if sh not in known_shapes:
-        print("New shape:", sh)
-        known_shapes.add(sh)
 
     return CVMM.apply(x, sel.raw_sel, sel.sel_index, sel.sel, keys, sel.out_index, sel.reduction_weight)
 
 
-def cvmm_prepare_sel2(sel: Union[torch.Tensor, CVMMSel], w: Optional[torch.Tensor] = None, route_input: bool = False) -> CVMMSel:
-    # Has multiple selections for each batch element
+def cvmm_prepare_sel2(
+    sel: Union[torch.Tensor, CVMMSel], w: Optional[torch.Tensor] = None,
+    route_input: bool = False, *, n_experts: Optional[int] = None,
+) -> CVMMSel:
+    """Prepare a top-k selector. Supply the expert count to enable GPU counting sort.
+
+    Expert IDs must be in [0, n_experts). The fast path returns int32 indices
+    and can vary the order of routes within an expert.
+    """
     if isinstance(sel, CVMMSel):
         if route_input:
             route_index = sel.out_index if sel.out_index is not None else sel.sel_index
             return CVMMSel(sel.raw_sel, sel.sel, route_index, None, w)
         return CVMMSel(sel.raw_sel, sel.sel, sel.sel_index, sel.out_index, w)
 
-    n_per_batch = sel.shape[-1]
+    if _can_count_routes(sel, n_experts):
+        return _count_routes(sel, n_experts, w, route_input)
 
+    n_per_batch = sel.shape[-1]
     fsel = sel.flatten().to(torch.int32)
     ssel, sel_index = fsel.sort()
 
     if route_input:
         return CVMMSel(fsel.view_as(sel), ssel.view_as(sel), sel_index, None, w)
 
-    in_index = sel_index // n_per_batch
+    in_index = torch.div(sel_index, n_per_batch, rounding_mode="trunc")
     return CVMMSel(fsel.view_as(sel), ssel.view_as(sel), in_index, sel_index, w)
+
+
+def _can_count_routes(sel, n_experts):
+    return (
+        n_experts is not None and 1 <= n_experts <= 1024
+        and sel.dtype in (torch.int32, torch.int64)
+        # Large selectors scatter one packed (expert, route) per row.
+        and 8192 <= sel.numel() <= 2**32 // max(128, triton.next_power_of_2(n_experts))
+        and cvmm_use_expert_schedule and cvmm_use_triton_expert_offsets
+        and sel.is_cuda and sel.is_contiguous() and hasattr(tl, "histogram")
+        and _capability(sel.device)[0] >= 8
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+
+
+@triton.jit
+def _route_histogram(sel, raw, counts, routes, experts, B: tl.constexpr, E: tl.constexpr):
+    group = tl.program_id(0)
+    row = group * B + tl.arange(0, B)
+    ids = tl.load(sel + row, mask=row < routes, other=-1).to(tl.int32)
+    tl.store(raw + row, ids, mask=row < routes)
+    # Negative IDs are ignored by histogram. Count only valid routes, so
+    # the global prefix also checks the user-supplied number of experts.
+    hist = tl.histogram(tl.where(ids < experts, ids, -1), E)
+    tl.store(counts + group * E + tl.arange(0, E), hist)
+
+
+@triton.jit
+def _route_group_offsets(counts, totals, groups, E: tl.constexpr, G: tl.constexpr, P: tl.constexpr):
+    # Scan groups independently for each expert. Each group gets its own
+    # counter, avoiding a single hot atomic address for popular experts.
+    e = tl.program_id(0) * P + tl.arange(0, P)
+    g = tl.arange(0, G)
+    p = counts + e[:, None] + g[None, :] * E
+    h = tl.load(p, mask=g[None, :] < groups, other=0)
+    tl.store(p, tl.cumsum(h, 1) - h, mask=g[None, :] < groups)
+    tl.store(totals + e, tl.sum(h, 1))
+
+
+@triton.jit
+def _route_expert_offsets(totals, routes, E: tl.constexpr):
+    e = tl.arange(0, E)
+    counts = tl.load(totals + e)
+    tl.store(totals + e, tl.cumsum(counts, 0) - counts)
+    tl.store(totals + E, tl.sum(counts, 0) == routes)
+
+
+@triton.jit
+def _route_scatter(raw, counters, offsets, sorted_ids, route_idx, token_idx,
+                   routes, experts, B: tl.constexpr, E: tl.constexpr, K: tl.constexpr,
+                   R: tl.constexpr, SHIFT: tl.constexpr):
+    row = tl.program_id(0) * R + tl.arange(0, R)
+    ids = tl.load(raw + row, mask=row < routes, other=-1)
+    valid = (ids >= 0) & (ids < experts)
+    start = tl.load(offsets + ids, mask=valid, other=0)
+    group = tl.program_id(0) // (B // R)
+    local = tl.atomic_add(counters + group * E + ids, 1, mask=valid, sem="relaxed")
+    pos = start + local
+    if SHIFT:
+        # One irregular store instead of three. Unpack in place in a
+        # separate pass where all reads and writes are contiguous.
+        tl.store(route_idx + pos, row | (ids << SHIFT), mask=valid)
+    else:
+        tl.store(route_idx + pos, row, mask=valid)
+        tl.store(sorted_ids + pos, ids, mask=valid)
+        if token_idx is not None:
+            tl.store(token_idx + pos, row // K, mask=valid)
+
+
+@triton.jit
+def _route_unpack(route_idx, sorted_ids, token_idx, routes, K: tl.constexpr, SHIFT: tl.constexpr):
+    pos = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+    valid = pos < routes
+    packed = tl.load(route_idx + pos, mask=valid, other=0).to(tl.uint32)
+    row = packed & ((1 << SHIFT) - 1)
+    tl.store(route_idx + pos, row, mask=valid)
+    tl.store(sorted_ids + pos, packed >> SHIFT, mask=valid)
+    if token_idx is not None:
+        tl.store(token_idx + pos, row // K, mask=valid)
+
+
+def _count_routes(sel, n_experts, weights, route_input):
+    routes = sel.numel()
+    block = 2048 if routes <= 524288 else (4096 if routes <= 2**22 else 8192)
+    groups = triton.cdiv(routes, block)
+    per_scan = 4 if groups <= 2048 else 1
+    bins = max(128, triton.next_power_of_2(n_experts))
+    counts = torch.empty((groups, bins), device=sel.device, dtype=torch.int32)
+    offsets = counts.new_empty(bins + 1)
+    raw = counts.new_empty(sel.shape)
+    sorted_ids = torch.empty_like(raw)
+    route_idx = counts.new_empty(routes)
+    token_idx = None if route_input else torch.empty_like(route_idx)
+    k = 1 if route_input else sel.shape[-1]
+    shift = (routes - 1).bit_length() if routes >= 131072 else 0
+    scatter_block = 512 if shift else 128
+    _launch(_route_histogram, (groups,), (sel, raw, counts), routes, n_experts, block, bins)
+    _launch(
+        _route_group_offsets, (bins // per_scan,), (counts, offsets),
+        groups, bins, triton.next_power_of_2(groups), per_scan,
+    )
+    _launch(_route_expert_offsets, (1,), (offsets,), routes, bins)
+    torch._assert_async(offsets[-1], "Expert ID outside [0, n_experts)")
+    _launch(
+        _route_scatter, (triton.cdiv(routes, scatter_block),), (raw, counts, offsets, sorted_ids, route_idx, token_idx),
+        routes, n_experts, block, bins, k, scatter_block, shift,
+    )
+    if shift:
+        _launch(_route_unpack, (triton.cdiv(routes, 1024),), (route_idx, sorted_ids, token_idx), routes, k, shift)
+    if route_input:
+        return CVMMSel(raw, sorted_ids, route_idx, None, weights)
+    return CVMMSel(raw, sorted_ids, token_idx, route_idx, weights)

@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import triton
+
+from benchmark_moe_shapes import install_pg199_benchmark_workaround
 
 
 ORIGINAL_COMMIT = "27554dc"
@@ -64,22 +65,6 @@ TOLERANCES = {
         "weights_grad": (3.5e-1, 1e-1),
     },
 }
-
-
-def install_pg199_benchmark_workaround() -> None:
-    for i in range(torch.cuda.device_count()):
-        if "PG199" in torch.cuda.get_device_name(i):
-            print(
-                "WARNING: PG199 has broken cuda event counters. "
-                "Switching to cuda-graph based performance measurement."
-            )
-
-            def do_bench(fn, *args, **kwargs):
-                fn()
-                return triton.testing.do_bench_cudagraph(fn, *args, **kwargs)
-
-            triton.testing.do_bench = do_bench
-            break
 
 
 def _dtype_for(mode: str, tensor_name: str) -> torch.dtype:

@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 from typing import List
+import argparse
+import gc
 import os
+import statistics
 import subprocess
 import sys
 import time
@@ -17,11 +20,22 @@ from cvmm import CVMMSel, cvmm, cvmm_prepare_sel2
 def install_pg199_benchmark_workaround():
     for i in range(torch.cuda.device_count()):
         if "PG199" in torch.cuda.get_device_name(i):
-            print("WARNING: PG199 has broken cuda event counters. Switching to cuda-graph based performance measurement.")
+            print("PG199 detected. Timing Triton autotuning with CUDA graph replay and synchronized wall clocks.")
 
-            def do_bench(fn, *args, **kwargs):
+            def do_bench(fn, *, quantiles=None, return_mode="mean", **kwargs):
+                # Triton 3.9's do_bench_cudagraph still uses CUDA events.
+                # Compile before capture, then finish preparing the inputs
+                # before the benchmark stream reads them.
                 fn()
-                return triton.testing.do_bench_cudagraph(fn, *args, **kwargs)
+                torch.cuda.current_stream().synchronize()
+                with torch.cuda.stream(torch.cuda.Stream()):
+                    graph = torch.cuda.CUDAGraph()
+                    graph.capture_begin()
+                    fn()
+                    graph.capture_end()
+                    graph.replay()
+                    samples = _time_replays(graph, 4)
+                return triton.testing._summarize_statistics(samples, quantiles, return_mode)
 
             triton.testing.do_bench = do_bench
             break
@@ -72,11 +86,12 @@ experiments: List[ExperimentShape] = [
 ]
 
 
-def prepare_selection(sel: torch.Tensor, weights: torch.Tensor | None, route_input: bool) -> CVMMSel:
-    return cvmm_prepare_sel2(sel, weights, route_input=route_input)
+def prepare_selection(sel: torch.Tensor, weights: torch.Tensor | None, route_input: bool,
+                      n_experts: int | None = None) -> CVMMSel:
+    return cvmm_prepare_sel2(sel, weights, route_input=route_input, n_experts=n_experts)
 
 
-def benchmark(s: ExperimentShape, n_iters: int):
+def _make_inputs(s: ExperimentShape):
     device = "cuda"
 
     x_shape = (s.B, s.T, s.K, s.N) if s.route_input else (s.B, s.T, s.N)
@@ -86,12 +101,88 @@ def benchmark(s: ExperimentShape, n_iters: int):
     weights = None
     if s.weighted:
         weights = torch.randn(s.B, s.T, s.K, dtype=torch.float32, device=device, requires_grad=True)
+    return test_data, w, sel, weights
 
-    sel2 = prepare_selection(sel, weights, s.route_input)
+
+def _make_cvmm_projection(s: ExperimentShape, impl=cvmm_module):
+    x, w, sel, weights = _make_inputs(s)
+
+    def forward():
+        routes = impl.cvmm_prepare_sel2(sel, weights, route_input=s.route_input, n_experts=s.N_E)
+        with torch.autocast("cuda", torch.bfloat16):
+            return impl.cvmm(x, routes, w)
+
+    params = [x, w] if weights is None else [x, w, weights]
+    return params, forward
+
+
+def projection_grad(s: ExperimentShape, x: torch.Tensor):
+    """One independent gradient per output element, allocated outside timing."""
+    shape = (s.B, s.T, s.E) if s.weighted else (s.B, s.T, s.K, s.E)
+    return torch.randn(shape, device=x.device, dtype=x.dtype)
+
+
+def benchmark_graph(s: ExperimentShape, n_iters: int, *, summed_loss: bool = False, impl=cvmm_module):
+    """Measure a whole projection step, including selector preparation."""
+    with torch.cuda.stream(torch.cuda.Stream()):
+        params, forward = _make_cvmm_projection(s, impl)
+        grad = None if summed_loss else projection_grad(s, params[0])
+
+        def step():
+            for p in params:
+                p.grad = None
+            y = forward()
+            if summed_loss:
+                y.sum().backward()
+            else:
+                y.backward(grad)
+
+        return measure_graph_step(step, n_iters)
+
+
+def measure_graph_step(step, n_iters: int):
+    """Time a warmed training step on the caller's non-default CUDA stream."""
+    for _ in range(3):
+        step()
+    torch.cuda.synchronize()
+    # Autotuning can leave warmup tensors in Python reference cycles.
+    # Release those before measuring a live eager step or reserving a graph pool.
+    gc.collect()
+    torch.cuda.reset_peak_memory_stats()
+    step()
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+        step()
+    for _ in range(3):
+        graph.replay()
+    return statistics.median(_time_replays(graph, n_iters)), peak / 2**20
+
+
+def _time_replays(graph, n_iters):
+    torch.cuda.synchronize()
+    # Synchronized wall time avoids PG199 event counters. Inputs and
+    # upstream gradients stay on the device throughout the timed region.
+    samples = []
+    for _ in range(5):
+        start = time.perf_counter()
+        for _ in range(n_iters):
+            graph.replay()
+        torch.cuda.synchronize()
+        samples.append((time.perf_counter() - start) * 1000 / n_iters)
+    return samples
+
+
+def benchmark(s: ExperimentShape, n_iters: int):
+    test_data, w, sel, weights = _make_inputs(s)
+    grad = projection_grad(s, test_data)
+
+    sel2 = prepare_selection(sel, weights, s.route_input, s.N_E)
 
     with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
         r = cvmm(test_data, sel2, w)
-    r.sum().backward()
+    r.backward(grad)
     torch.cuda.synchronize()
 
     tsum_sel = 0.0
@@ -104,7 +195,7 @@ def benchmark(s: ExperimentShape, n_iters: int):
             weights.grad = None
 
         start = time.perf_counter()
-        sel2 = prepare_selection(sel, weights, s.route_input)
+        sel2 = prepare_selection(sel, weights, s.route_input, s.N_E)
         torch.cuda.synchronize()
         t_sel = time.perf_counter()
 
@@ -113,7 +204,7 @@ def benchmark(s: ExperimentShape, n_iters: int):
         torch.cuda.synchronize()
         t_fw = time.perf_counter()
 
-        r.sum().backward()
+        r.backward(grad)
         torch.cuda.synchronize()
         t_bw = time.perf_counter()
 
@@ -132,7 +223,9 @@ def run_one(index: int, n_iters: int):
         if "CVMM_LOWMEM_CHUNK_SIZE" in os.environ:
             cvmm_module.cvmm_lowmem_chunk_size = int(os.environ["CVMM_LOWMEM_CHUNK_SIZE"])
     print("Selected GPU type:", torch.cuda.get_device_name(torch.cuda.current_device()))
+    print("Upstream gradient: dense random")
     e = experiments[index]
+    torch.manual_seed(123 + index)
     sel_time, fw_time, bw_time = benchmark(e, n_iters)
     print(
         f"Shape: {e.name} | B={e.B}, T={e.T}, N={e.N}, E={e.E}, K={e.K}, N_E={e.N_E}, "
@@ -142,10 +235,31 @@ def run_one(index: int, n_iters: int):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 3 and sys.argv[1] == "--shape-index":
-        iters = int(sys.argv[3]) if len(sys.argv) >= 4 else 20
-        run_one(int(sys.argv[2]), iters)
+    parser = argparse.ArgumentParser(description="Benchmark MoE projections.")
+    parser.add_argument("iters", nargs="?", type=int, default=20)
+    parser.add_argument("--shape-index", type=int, choices=range(len(experiments)))
+    parser.add_argument("--graph", action="store_true", help="Time CUDA graph replay with dense random gradients")
+    parser.add_argument("--summed-loss", action="store_true", help="Debug only: broadcast a unit gradient during graph replay")
+    args = parser.parse_args()
+    if args.iters < 1:
+        parser.error("iters must be positive")
+    if args.summed_loss and not args.graph:
+        parser.error("--summed-loss is a debug option for --graph")
+    if args.graph:
+        install_pg199_benchmark_workaround()
+        print("Selected GPU type:", torch.cuda.get_device_name())
+        print("Upstream gradient:", "debug (summed loss)" if args.summed_loss else "dense random")
+        for i, shape in enumerate(experiments):
+            if args.shape_index is not None and args.shape_index != i:
+                continue
+            torch.manual_seed(123 + i)
+            ms, mib = benchmark_graph(shape, args.iters, summed_loss=args.summed_loss)
+            print(f"Shape: {shape.name} | graph: {ms:.6f}ms | peak allocated: {mib:.2f} MiB", flush=True)
+            # Autotune failures can hold previous shapes' graph pools in
+            # traceback cycles. Release them outside the measured region.
+            gc.collect()
+    elif args.shape_index is not None:
+        run_one(args.shape_index, args.iters)
     else:
-        iters = int(sys.argv[1]) if len(sys.argv) >= 2 else 20
         for i in range(len(experiments)):
-            subprocess.run([sys.executable, __file__, "--shape-index", str(i), str(iters)], check=True)
+            subprocess.run([sys.executable, __file__, "--shape-index", str(i), str(args.iters)], check=True)

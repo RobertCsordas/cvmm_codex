@@ -46,7 +46,11 @@ def _make_common_inputs(s: ExperimentShape, weight_dtype: torch.dtype):
     return x, w, sel, gates
 
 
-def _bench_loop(n_iters: int, step: Callable[..., tuple[object, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]) -> BackendResult:
+def _bench_loop(
+    n_iters: int,
+    step: Callable[..., tuple[object, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]],
+    grad: torch.Tensor,
+) -> BackendResult:
     prep_sum = 0.0
     fw_sum = 0.0
     bw_sum = 0.0
@@ -62,7 +66,7 @@ def _bench_loop(n_iters: int, step: Callable[..., tuple[object, torch.Tensor, to
         out, x, w, gates = step("forward", prep_obj)
         _sync()
         t2 = time.perf_counter()
-        out.sum().backward()
+        out.backward(grad)
         _sync()
         t3 = time.perf_counter()
 
@@ -111,11 +115,12 @@ def benchmark_scattermoe(s: ExperimentShape, n_iters: int) -> BackendResult:
     # Warm up Python dispatch, torch.compile, Triton compilation/autotune, and backward.
     prep, _, _, _ = step("prep")
     out, _, _, _ = step("forward", prep)
-    out.sum().backward()
+    grad = torch.randn_like(out)
+    out.backward(grad)
     _sync()
     _clear_grad(x, w, gates)
 
-    return _bench_loop(n_iters, step)
+    return _bench_loop(n_iters, step, grad)
 
 
 def backend_status() -> dict[str, str]:

@@ -4,10 +4,7 @@ import argparse
 import importlib
 import os
 import sys
-import time
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 
@@ -15,7 +12,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from cvmm import cvmm, cvmm_prepare_sel2
+from benchmark_ffn_moe import (
+    BenchResult, FFNShape as FrameworkShape, _bench, benchmark_cvmm_ffn as benchmark_cvmm,
+)
 
 
 DEFAULT_EXTERNAL_PATHS = (
@@ -24,17 +23,6 @@ DEFAULT_EXTERNAL_PATHS = (
     os.environ.get("CVMM_DEEPSPEED_SRC", "/tmp/deepspeed_src"),
     os.environ.get("CVMM_MEGATRON_SRC", "/tmp/megatron_src"),
 )
-
-
-@dataclass(frozen=True)
-class FrameworkShape:
-    name: str
-    B: int
-    T: int
-    D: int
-    H: int
-    K: int
-    E: int
 
 
 # These are intentionally smaller than the main CVMM fine-grained E=512/K=8
@@ -48,53 +36,10 @@ framework_shapes = [
 ]
 
 
-@dataclass(frozen=True)
-class BenchResult:
-    fw_ms: float
-    bw_ms: float
-
-    @property
-    def total_ms(self) -> float:
-        return self.fw_ms + self.bw_ms
-
-
 def _add_optional_paths() -> None:
     for path in reversed(DEFAULT_EXTERNAL_PATHS):
         if path and Path(path).exists() and path not in sys.path:
             sys.path.insert(0, path)
-
-
-def _sync() -> None:
-    torch.cuda.synchronize()
-
-
-def _zero_grads(params) -> None:
-    for p in params:
-        if p is not None:
-            p.grad = None
-
-
-def _bench(n_iters: int, params, forward: Callable[[], torch.Tensor]) -> BenchResult:
-    out = forward()
-    out.sum().backward()
-    _sync()
-    _zero_grads(params)
-
-    fw_sum = 0.0
-    bw_sum = 0.0
-    for _ in range(n_iters):
-        _zero_grads(params)
-        t0 = time.perf_counter()
-        out = forward()
-        _sync()
-        t1 = time.perf_counter()
-        out.sum().backward()
-        _sync()
-        t2 = time.perf_counter()
-        fw_sum += t1 - t0
-        bw_sum += t2 - t1
-    scale = 1000.0 / n_iters
-    return BenchResult(fw_sum * scale, bw_sum * scale)
 
 
 def _torch_dist_init(port: str = "29621") -> None:
@@ -117,26 +62,6 @@ def _destroy_torch_dist() -> None:
             dist.destroy_process_group()
     except Exception:
         pass
-
-
-def benchmark_cvmm(s: FrameworkShape, n_iters: int) -> BenchResult:
-    x = torch.randn(s.B, s.T, s.D, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    gate = torch.randn(s.D, s.E, device="cuda", dtype=torch.float32, requires_grad=True)
-    w_up = torch.randn(s.E, s.D, s.H, device="cuda", dtype=torch.float32, requires_grad=True)
-    w_down = torch.randn(s.E, s.H, s.D, device="cuda", dtype=torch.float32, requires_grad=True)
-
-    def forward() -> torch.Tensor:
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            logits = x @ gate
-            probs = torch.softmax(logits.float(), dim=-1)
-            weights, sel = probs.topk(s.K, dim=-1)
-            weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-20)
-            sel_up = cvmm_prepare_sel2(sel)
-            hidden = F.gelu(cvmm(x, sel_up, w_up))
-            sel_down = cvmm_prepare_sel2(sel_up, weights, route_input=True)
-            return cvmm(hidden.view(s.B, s.T, s.K, s.H), sel_down, w_down)
-
-    return _bench(n_iters, [x, gate, w_up, w_down], forward)
 
 
 class _DeepSpeedExpert(nn.Module):
@@ -335,13 +260,13 @@ def main() -> None:
     parser.add_argument("--strict", action="store_true", help="Raise when a backend fails instead of reporting it.")
     args = parser.parse_args()
 
-    if args.pg199_workaround:
+    if args.pg199_workaround or args.backend in ("cvmm", "all"):
         from benchmark_moe_shapes import install_pg199_benchmark_workaround
 
         install_pg199_benchmark_workaround()
 
     print("Selected GPU type:", torch.cuda.get_device_name(torch.cuda.current_device()))
-    print("PG199 workaround:", "enabled" if args.pg199_workaround else "disabled")
+    print("Upstream gradient: dense random")
 
     if args.backend == "status":
         for name, msg in backend_status().items():

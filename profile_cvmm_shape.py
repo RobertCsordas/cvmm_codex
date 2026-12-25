@@ -5,21 +5,16 @@ import torch
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 
-from benchmark_moe_shapes import experiments, prepare_selection
+from benchmark_moe_shapes import (
+    _make_inputs, experiments, install_pg199_benchmark_workaround, prepare_selection, projection_grad,
+)
 from cvmm import cvmm
 
 
 def make_inputs(index: int):
     shape = experiments[index]
-    device = "cuda"
-    x_shape = (shape.B, shape.T, shape.K, shape.N) if shape.route_input else (shape.B, shape.T, shape.N)
-    x = torch.randn(*x_shape, dtype=torch.bfloat16, device=device, requires_grad=True)
-    w = torch.randn(shape.N_E, shape.N, shape.E, dtype=torch.float32, device=device, requires_grad=True)
-    sel = torch.randn(shape.B, shape.T, shape.N_E, dtype=torch.bfloat16, device=device).topk(shape.K, dim=-1).indices
-    weights = None
-    if shape.weighted:
-        weights = torch.randn(shape.B, shape.T, shape.K, dtype=torch.float32, device=device, requires_grad=True)
-    sel2 = prepare_selection(sel, weights, shape.route_input)
+    x, w, sel, weights = _make_inputs(shape)
+    sel2 = prepare_selection(sel, weights, shape.route_input, shape.N_E)
     return shape, x, w, weights, sel2
 
 
@@ -37,7 +32,10 @@ def main():
     parser.add_argument("--warmups", type=int, default=2)
     args = parser.parse_args()
 
+    install_pg199_benchmark_workaround()
+    torch.manual_seed(123 + args.shape_index)
     shape, x, w, weights, sel2 = make_inputs(args.shape_index)
+    grad = projection_grad(shape, x) if args.warmups or args.phase != "forward" else None
     print("Selected GPU type:", torch.cuda.get_device_name(torch.cuda.current_device()))
     print("Shape:", shape)
 
@@ -45,7 +43,7 @@ def main():
         clear_grads(x, w, weights)
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             y = cvmm(x, sel2, w)
-        y.sum().backward()
+        y.backward(grad)
     torch.cuda.synchronize()
 
     clear_grads(x, w, weights)
@@ -60,14 +58,14 @@ def main():
             y = cvmm(x, sel2, w)
         torch.cuda.synchronize()
         torch.cuda.cudart().cudaProfilerStart()
-        y.sum().backward()
+        y.backward(grad)
         torch.cuda.synchronize()
         torch.cuda.cudart().cudaProfilerStop()
     else:
         torch.cuda.cudart().cudaProfilerStart()
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             y = cvmm(x, sel2, w)
-        y.sum().backward()
+        y.backward(grad)
         torch.cuda.synchronize()
         torch.cuda.cudart().cudaProfilerStop()
 
